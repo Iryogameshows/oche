@@ -143,7 +143,7 @@ const GUIDE = {
   unclear: 'Board nicht klar zu sehen. Steht etwas davor oder spiegelt das Licht?',
   top: 'Oben abgeschnitten. Kamera etwas nach oben.', bottom: 'Unten abgeschnitten. Kamera etwas nach unten.',
   left: 'Links abgeschnitten. Kamera etwas nach links.', right: 'Rechts abgeschnitten. Kamera etwas nach rechts.',
-  close: 'Zu nah. Etwas weiter weg.', far: 'Näher ran.', flat: 'Zu gerade davor. Stell die Kamera mehr zur Seite.',
+  close: 'Zu nah. Etwas weiter weg.', far: 'Näher ran oder heranzoomen.', flat: 'Zu gerade davor. Stell die Kamera mehr zur Seite.',
   steep: 'Zu schräg. Stell die Kamera mehr vor das Board.', hold: 'Gut so. Kurz stillhalten.',
 };
 const guide = { code: '', seen: 0, said: '', at: 0 };
@@ -218,31 +218,32 @@ const calPos = e => { // canvas nutzt object-fit: contain
 };
 let grabOff = [0, 0];
 const fingers = new Map(); // Finger auf dem Kamerabild: einer zieht oder verschiebt, zwei zoomen
-const setZoom = (z, x = cam.w / 2, y = cam.h / 2) => { cam.zoomAt(z, x, y); showZoom(); };
-const showZoom = () => { const i = $('#zoom'); if (i) { i.value = cam.zoom; $('#zoomv').textContent = f1(cam.zoom) + '×'; } };
+const setZoom = (z, x = cam.w / 2, y = cam.h / 2) => { manual ? cam.zoomAt(z, x, y) : cam.searchZoom(z, x, y); showZoom(); };
+const zoomNow = () => manual ? cam.zoom : cam.searchValue, touchable = () => manual || cam.searching;
+const showZoom = () => { const i = $('#zoom'); if (i) { i.value = zoomNow(); $('#zoomv').textContent = f1(zoomNow()) + '×'; } };
 app.addEventListener('pointerdown', e => {
-  if (e.target.id !== 'cal' || !manual) return;
+  if (e.target.id !== 'cal' || !touchable()) return;
   const p = calPos(e); fingers.set(e.pointerId, p); e.target.setPointerCapture(e.pointerId);
-  if (fingers.size > 1) { drag = -1; return; }
+  if (fingers.size > 1 || !manual) { drag = -1; return; }
   const d = cam.pts.map(q => Math.hypot(q[0] - p[0], q[1] - p[1])), i = d.indexOf(Math.min(...d));
   if (d[i] > 44 * cam.w / e.target.getBoundingClientRect().width) return; // daneben: Bild verschieben
   drag = i; grabOff = [cam.pts[i][0] - p[0], cam.pts[i][1] - p[1]];
 });
 app.addEventListener('pointermove', e => {
-  const was = fingers.get(e.pointerId); if (!was || e.target.id !== 'cal') return;
+  const was = fingers.get(e.pointerId); if (!was || e.target.id !== 'cal' || !touchable()) return;
   const p = calPos(e); fingers.set(e.pointerId, p);
   if (fingers.size === 2) {
     const o = [...fingers].find(([k]) => k !== e.pointerId)[1], gap = q => Math.hypot(q[0] - o[0], q[1] - o[1]);
     cam.pan((p[0] - was[0]) / 2, (p[1] - was[1]) / 2);
-    return setZoom(cam.zoom * gap(p) / Math.max(20, gap(was)), (p[0] + o[0]) / 2, (p[1] + o[1]) / 2);
+    return setZoom(zoomNow() * gap(p) / Math.max(20, gap(was)), (p[0] + o[0]) / 2, (p[1] + o[1]) / 2);
   }
   if (fingers.size > 2) return;
-  if (drag < 0) return cam.pan(p[0] - was[0], p[1] - was[1]);
+  if (drag < 0) { cam.pan(p[0] - was[0], p[1] - was[1]); if (!manual) { cam.seen = null; cam.hits = 0; cam.keepView(); } return; }
   cam.pts[drag] = [Math.max(0, Math.min(cam.w, p[0] + grabOff[0])), Math.max(0, Math.min(cam.h, p[1] + grabOff[1]))];
 });
 for (const t of ['pointerup', 'pointercancel']) app.addEventListener(t, e => { fingers.delete(e.pointerId); drag = -1; });
-app.addEventListener('wheel', e => { if (e.target.id === 'cal' && manual) { e.preventDefault(); setZoom(cam.zoom * Math.exp(-e.deltaY / 400), ...calPos(e)); } }, { passive: false });
-app.addEventListener('input', e => { if (e.target.id === 'zoom') setZoom(+e.target.value, ...centerPts()); });
+app.addEventListener('wheel', e => { if (e.target.id === 'cal' && touchable()) { e.preventDefault(); setZoom(zoomNow() * Math.exp(-e.deltaY / 400), ...calPos(e)); } }, { passive: false });
+app.addEventListener('input', e => { if (e.target.id === 'zoom' && touchable()) setZoom(+e.target.value, ...(manual || cam.seen ? centerPts() : [])); });
 const centerPts = () => [0, 1].map(c => cam.pts.reduce((a, p) => a + p[c], 0) / 4);
 
 /* ---------- Ansage ---------- */
@@ -327,14 +328,16 @@ function playView() {
 }
 function camView() {
   const devs = cam.devices?.length > 1 ? `<select id="devs" aria-label="Kamera wählen">${cam.devices.map((d, i) => `<option value="${esc(d.deviceId)}" ${d.deviceId === cam.deviceId ? 'selected' : ''}>${esc(d.label || 'Kamera ' + (i + 1))}</option>`).join('')}</select>` : '';
+  const range = manual ? { min: 1, max: MAX_ZOOM } : cam.searchRange;
+  const slider = `<label class="row">Zoom<input class="grow" type="range" id="zoom" min="${range.min}" max="${range.max}" step="0.05" value="${zoomNow()}"><output id="zoomv">${f1(zoomNow())}×</output></label>`;
   if (!manual) return `<div class="cal auto"><p id="guide" role="status" aria-live="polite">${camMsg || 'Suche das Board …'}</p>
     <canvas id="cal" width="${cam.w}" height="${cam.h}" aria-label="Kamerabild"></canvas>
-    <div class="stack"><p class="note">Zieh alle Pfeile aus dem Board und stell das Handy fest hin, schräg davor. Die App findet das Board selbst und startet, sobald alles passt.</p>${devs}
+    <div class="stack">${slider}<p class="note">Zieh alle Pfeile aus dem Board und stell das Handy fest hin, schräg davor. Die App findet das Board selbst und startet, sobald alles passt.</p>${devs}
     <div class="bar"><button data-a="camback">Abbrechen</button><button class="bare" data-a="manual">Von Hand einrichten</button></div></div></div>`;
   return `<div class="cal"><div class="stack"><h2>Board einrichten</h2>
     <ol class="note"><li>Handy fest hinstellen, schräg vor dem Board, etwa 50 bis 80 cm entfernt. Das ganze Board muss im Bild sein, die Pfeile stecken noch nicht. Ist es klein, zoom mit zwei Fingern heran.</li><li>Zieh die gelben Kreise auf den äußeren Doppeldraht, genau zwischen ${CAL_NAMES.join(', ')}.</li><li>Tippe auf „Genau ausrichten“. Die blauen Linien sollen auf den Drähten liegen.</li></ol></div>
     <canvas id="cal" width="${cam.w}" height="${cam.h}" aria-label="Kamerabild mit vier verschiebbaren Punkten"></canvas>
-    <div class="stack"><label class="row">Zoom<input class="grow" type="range" id="zoom" min="1" max="${MAX_ZOOM}" step="0.05" value="${cam.zoom}"><output id="zoomv">${f1(cam.zoom)}×</output></label>
+    <div class="stack">${slider}
     ${devs}
     <div class="bar"><button data-a="auto">Automatisch</button><button data-a="refine">Genau ausrichten</button></div><button class="go" data-a="camgo">Passt, mitzählen</button></div></div>`;
 }
