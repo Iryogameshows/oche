@@ -13,8 +13,9 @@ export function blur(src, w, h) { // 3x3-Mittelwert auf RGBA
 }
 
 export class Detector {
-  constructor(w, h, pts) {
+  constructor(w, h, pts, lens) { // lens: Brennweite und Bildmitte, falls nur ein Ausschnitt verwendet wird
     this.w = w; this.h = h;
+    this.lens = lens || { f: 0.85 * Math.max(w, h), cx: w / 2, cy: h / 2 };
     this.H = homography(CAL, pts);
     this.inv = homography(pts, CAL);
     const c = project(this.H, 0, 0);
@@ -33,7 +34,7 @@ export class Detector {
 
   // Kameralage aus der Homographie: in welche Bildrichtung ragt ein Pfeil aus dem Board?
   pose() {
-    const f = 0.85 * Math.max(this.w, this.h), cx = this.w / 2, cy = this.h / 2, H = this.H;
+    const { f, cx, cy } = this.lens, H = this.H;
     const col = k => [(H[k] - cx * H[k + 6]) / f, (H[k + 3] - cy * H[k + 6]) / f, H[k + 6]];
     const a = col(0), b = col(1), t = col(2);
     const l = 2 / (Math.hypot(...a) + Math.hypot(...b)) * Math.sign(t[2]);
@@ -44,6 +45,9 @@ export class Detector {
       return [f * p[0] / p[2] + cx, f * p[1] / p[2] + cy];
     };
   }
+
+  // Wie schräg schaut die Kamera? 0 = genau von vorn, 1 = von der Seite
+  get slant() { const a = this.out(0, 0, 0), b = this.out(0, 0, 50); return Math.hypot(b[0] - a[0], b[1] - a[1]) / (50 * this.s); }
 
   // Ein Kamerabild auswerten. Rückgabe: null oder {type:'dart'|'takeout'|'disturbed'|'ready'}
   process(px) {
@@ -242,26 +246,32 @@ function fit(p) {
   return t => mo + k * (t - mt);
 }
 
+// Rot-Grün-Wert -1 (grün) bis 1 (rot), unabhängig von der Helligkeit
+export const redGreen = (px, i) => Math.max(-1, Math.min(1, 2.4 * (px[i] - px[i + 1]) / (px[i] + px[i + 1] + 40)));
+
 // Kalibrierung verfeinern: Punkte so schieben, dass rote und grüne Felder genau auf den Ringen liegen
-export function refine(px, w, h, pts) {
-  const samples = [];
+const samples = [];
+{
   ORDER.forEach((_, i) => {
     const want = i % 2 ? -1 : 1; // 20 ist rot, 1 ist grün
     for (const da of [-7.5, -4, 0, 4, 7.5]) for (const [r, v] of [[100.2, 1], [103, 1], [105.8, 1], [163.2, 1], [166, 1], [168.8, 1], [95, 0], [111, 0], [158, 0], [174, 0]])
       samples.push([...polar(r, i * 18 + da), want, v]);
   });
-  const score = p => {
+}
+export function ringScore(px, w, h, p) {
     const H = homography(CAL, p);
     if (!H) return -1e9;
     let sum = 0;
     for (const [x, y, want, on] of samples) {
       const [u, v] = project(H, x, y), a = Math.round(u), b = Math.round(v);
       if (a < 0 || b < 0 || a >= w || b >= h) continue;
-      const i = (b * w + a) * 4, c = Math.max(-1, Math.min(1, (px[i] - px[i + 1]) / 50));
+      const c = redGreen(px, (b * w + a) * 4);
       sum += on ? c * want : -Math.abs(c);
     }
     return sum / samples.length;
-  };
+}
+export function refine(px, w, h, pts) {
+  const score = p => ringScore(px, w, h, p);
   let best = pts.map(p => [...p]), bs = score(best);
   const start = bs, size = Math.hypot(pts[0][0] - pts[2][0], pts[0][1] - pts[2][1]);
   // gemeinsame Bewegungen (alle Punkte) und Einzelpunkte abwechselnd
