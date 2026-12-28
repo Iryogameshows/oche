@@ -323,7 +323,7 @@ function playView() {
     ${offline ? '<p class="note" role="status">Verbindung zum Raum verloren. Ich verbinde neu …</p>' : ''}
     ${boardSvg(s.darts, 'class="face" data-a="board" role="img" aria-label="Dartscheibe. Antippen trägt einen Wurf ein."')}
     ${mine || cam.state !== 'aus' ? camBar() : `<p class="note">${esc(pl.name)} wirft am eigenen Board.</p>`}
-    <div class="bar"><button class="bare" data-a="voice" aria-pressed="${voice}">Ansage ${voice ? 'an' : 'aus'}</button>${isHost() ? '<button class="bare" data-a="quit">Spiel beenden</button>' : '<button class="bare" data-a="leave">Raum verlassen</button>'}</div>
+    <div class="bar"><button class="bare" data-a="voice" aria-pressed="${voice}">Ansage ${voice ? 'an' : 'aus'}</button>${cam.state !== 'aus' ? '<button class="bare" data-a="report">Falsch erkannt? Bilder sichern</button>' : ''}${isHost() ? '<button class="bare" data-a="quit">Spiel beenden</button>' : '<button class="bare" data-a="leave">Raum verlassen</button>'}</div>
   </section></div>`;
 }
 function camView() {
@@ -333,7 +333,7 @@ function camView() {
   if (!manual) return `<div class="cal auto"><p id="guide" role="status" aria-live="polite">${camMsg || 'Suche das Board …'}</p>
     <canvas id="cal" width="${cam.w}" height="${cam.h}" aria-label="Kamerabild"></canvas>
     <div class="stack">${slider}<p class="note">Zieh alle Pfeile aus dem Board und stell das Handy fest hin, schräg davor. Die App findet das Board selbst und startet, sobald alles passt.</p>${devs}
-    <div class="bar"><button data-a="camback">Abbrechen</button><button class="bare" data-a="manual">Von Hand einrichten</button></div></div></div>`;
+    <div class="bar"><button data-a="camback">Abbrechen</button><button class="bare" data-a="manual">Von Hand einrichten</button><button class="bare" data-a="report">Bilder sichern</button></div></div></div>`;
   return `<div class="cal"><div class="stack"><h2>Board einrichten</h2>
     <ol class="note"><li>Handy fest hinstellen, schräg vor dem Board, etwa 50 bis 80 cm entfernt. Das ganze Board muss im Bild sein, die Pfeile stecken noch nicht. Ist es klein, zoom mit zwei Fingern heran.</li><li>Zieh die gelben Kreise auf den äußeren Doppeldraht, genau zwischen ${CAL_NAMES.join(', ')}.</li><li>Tippe auf „Genau ausrichten“. Die blauen Linien sollen auf den Drähten liegen.</li></ol></div>
     <canvas id="cal" width="${cam.w}" height="${cam.h}" aria-label="Kamerabild mit vier verschiebbaren Punkten"></canvas>
@@ -386,6 +386,12 @@ const on = {
     try { await navigator.clipboard.writeText(url); toast('Link kopiert.'); } catch { toast(url); }
   },
   cam: () => { manual = false; openCamera(); },
+  report: async () => {
+    const b = await cam.sheet(); if (!b) return toast('Noch keine Bilder da. Starte zuerst die Kamera.');
+    const file = new File([b], 'oche-bilder.jpg', { type: 'image/jpeg' });
+    try { if (navigator.canShare?.({ files: [file] })) return await navigator.share({ files: [file] }); } catch (e) { if (e.name === 'AbortError') return; }
+    const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = file.name; a.click(); toast('Bild gespeichert.');
+  },
   manual: () => { manual = true; cam.searching = false; cam.state = 'bereit'; shown = ''; render(); },
   auto: () => { manual = false; camMsg = ''; cam.search(); shown = ''; render(); }, camoff: () => { cam.stop(); render(); },
   camback: () => { cam.stop(); window.speechSynthesis?.cancel(); view = 'main'; render(); },

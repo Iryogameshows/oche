@@ -117,6 +117,19 @@ export class Camera {
     this.paused = false; this.searching = false; this.state = 'aktiv';
     return true;
   }
+  // Die letzten sechs ausgewerteten Bilder merken (nur auf diesem Gerät), um Fehler zeigen zu können
+  keep(text, tip) {
+    const c = document.createElement('canvas'); c.width = this.w; c.height = this.h;
+    c.getContext('2d').drawImage(this.cv, 0, 0); this.shots = [...(this.shots || []), { c, text, tip }].slice(-6);
+  }
+  async sheet() {
+    if (this.stream) { this.grab(); this.keep('jetzt, ' + this.state); }
+    const s = this.shots || []; if (!s.length) return null;
+    const w = Math.max(...s.map(q => q.c.width)), h = Math.max(...s.map(q => q.c.height)) + 34, o = document.createElement('canvas');
+    o.width = w * 2; o.height = h * Math.ceil(s.length / 2); const g = o.getContext('2d'); g.fillStyle = '#000'; g.fillRect(0, 0, o.width, o.height); g.font = '22px sans-serif';
+    s.forEach((q, i) => { const x = i % 2 * w, y = (i >> 1) * h; g.drawImage(q.c, x, y + 34); g.fillStyle = '#fff'; g.fillText(`${i + 1}. ${q.text}${q.tip ? ', Pixel ' + q.tip.map(Math.round) : ''}`, x + 8, y + 25); });
+    return new Promise(f => o.toBlob(f, 'image/jpeg', 0.92));
+  }
   tick() {
     if (this.video.videoWidth && (this.video.videoWidth !== this.vw || this.video.videoHeight !== this.vh)) {
       const auto = this.searching || this.state === 'aktiv'; this.home = null;
@@ -127,6 +140,6 @@ export class Camera {
     if (this.searching) { if (this.video.readyState >= 2 && !document.hidden && this.n++ % 4 === 3) this.look(); return; }
     if (this.paused || !this.det || this.video.readyState < 2 || document.hidden) return;
     const e = this.det.process(this.grab());
-    if (e) this.onEvent(e);
+    if (e) { this.keep(e.type === 'dart' ? `Pfeil: ${e.m}x${e.n} bei ${e.x.toFixed(0)},${e.y.toFixed(0)} mm` : e.type, e.tip); this.onEvent(e); }
   }
 }
