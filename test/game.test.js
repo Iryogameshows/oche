@@ -1,0 +1,14 @@
+import test from 'node:test'; import assert from 'node:assert/strict';
+import { replay, checkout, average, CRICKET } from '../app/js/game.js';
+import { scoreAt, centerOf, points, ORDER } from '../app/js/board.js';
+const d = (n, m = 1) => ({ t: 'dart', n, m }), next = { t: 'next' }, P = ['A', 'B'];
+const x = (start, o = {}) => ({ game: 'x01', start, out: 'double', legs: 1, ...o });
+test('Feld-Mittelpunkte ergeben das Feld', () => { for (const n of [...ORDER, 25]) for (const m of n === 25 ? [1, 2] : [1, 2, 3]) assert.deepEqual(scoreAt(...centerOf(n, m)), { n, m }); assert.equal(scoreAt(...centerOf(0, 0)).n, 0); });
+test('180, Wechsel, Schnitt', () => { const s = replay(P, x(501), [d(20, 3), d(20, 3), d(20, 3), next]); assert.equal(s.p[0].rem, 321); assert.equal(s.cur, 1); assert.equal(average(s.p[0]), 180); assert.equal(s.p[0].n180, 1); });
+test('Überworfen setzt zurück', () => { for (const e of [[d(20), d(20, 3)], [d(19), d(20)], [d(20), d(20)]]) { const s = replay(P, x(40), e); assert.ok(s.bust && s.wait); assert.equal(s.p[0].rem, 40); assert.equal(replay(P, x(40), [...e, next]).p[0].scored, 0); } });
+test('Doppel-Aus und Bull gewinnen', () => { assert.equal(replay(P, x(40), [d(20, 2)]).winner, 0); assert.equal(replay(P, x(50), [d(25, 2)]).winner, 0); assert.equal(replay(P, x(20, { out: 'single' }), [d(20)]).winner, 0); });
+test('Legs: Anwurf wechselt', () => { const c = x(40, { legs: 2 }); const s = replay(P, c, [d(20, 2), next]); assert.deepEqual([s.cur, s.leg, s.p[0].rem, s.p[0].legs, s.winner], [1, 2, 40, 1, null]); });
+test('Wurf nach drittem Pfeil beginnt nächste Aufnahme', () => { const s = replay(P, x(501), [d(1), d(1), d(1), d(5)]); assert.equal(s.cur, 1); assert.equal(s.p[1].rem, 496); });
+test('Cricket', () => { const c = { game: 'cricket', legs: 1 }; let s = replay(P, c, [d(20, 3), d(20, 2), d(7)]); assert.equal(s.p[0].pts, 40); s = replay(P, c, [...[20, 19, 18].map(n => d(n, 3)), next, next, ...[17, 16, 15].map(n => d(n, 3)), next, next, d(25, 2), d(25)]); assert.equal(s.winner, 0); });
+test('Rund um die Uhr', () => { const e = []; for (let i = 1; i <= 21; i++) e.push(d(i === 21 ? 25 : i)); assert.equal(replay(['A'], { game: 'clock', legs: 1 }, e).winner, 0); });
+test('Finish-Vorschläge stimmen', () => { const no = [159, 162, 163, 165, 166, 168, 169]; for (let r = 2; r <= 180; r++) { const c = checkout(r, 3, 'double'); if (r > 170 || no.includes(r)) assert.equal(c, null, r); else { assert.equal(c.reduce((a, q) => a + points(q), 0), r); assert.equal(c.at(-1).m, 2); } } });
