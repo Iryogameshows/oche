@@ -31,7 +31,7 @@ export class Camera {
   stop() {
     clearInterval(this.timer);
     this.stream?.getTracks().forEach(t => t.stop());
-    this.stream = null; this.det = null; this.state = 'aus'; this.paused = true; this.searching = false; this.seen = null;
+    this.stream = null; this.det = this.old = null; this.resumed = 0; this.state = 'aus'; this.paused = true; this.searching = false; this.seen = null;
   }
   async list() {
     return (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
@@ -89,7 +89,11 @@ export class Camera {
   get lens() { return { f: 0.85 * Math.max(this.w, this.h) * this.zoom * this.hw, cx: (this.vw / 2 - this.sx) / this.k, cy: (this.vh / 2 - this.sy) / this.k }; }
 
   // Automatik: Board suchen, Anweisungen melden, bei ruhigem Bild von selbst starten
-  search() { this.det = null; this.paused = true; this.searching = true; this.state = 'sucht'; this.seen = null; this.hits = 0; this.n = 0; const v = this.home || { zoom: 1, sx: 0, sy: 0 }; this.crop(v.zoom, v.sx, v.sy); }
+  search() {
+    // Bisherigen Stand aufheben: steht die Kamera noch gleich, geht es damit weiter (sonst würden steckende Pfeile als leeres Board gelten)
+    this.old = this.det && Date.now() - (this.resumed || 0) > 15000 ? { det: this.det, pts: this.pts, zoom: this.zoom, sx: this.sx, sy: this.sy, src: this.source(this.pts) } : null;
+    this.det = null; this.paused = true; this.searching = true; this.state = 'sucht'; this.seen = null; this.hits = 0; this.n = 0; const v = this.home || { zoom: 1, sx: 0, sy: 0 }; this.crop(v.zoom, v.sx, v.sy); }
+  source(pts) { return pts.map(([x, y]) => [this.sx + x * this.k, this.sy + y * this.k]); }
   look() {
     const q = locate(this.grab(), this.w, this.h), last = this.seen;
     this.seen = null;
@@ -101,6 +105,12 @@ export class Camera {
     const still = last && q.pts.every((p, i) => Math.hypot(p[0] - last[i][0], p[1] - last[i][1]) < 4 * d.s + 2);
     this.hits = still ? this.hits + 1 : 0;
     if (this.hits < 2) return this.onEvent({ type: 'guide', code });
+    const o = this.old, now = this.source(q.pts);
+    if (o && now.every((p, i) => Math.hypot(p[0] - o.src[i][0], p[1] - o.src[i][1]) < 9 * this.vw / this.w)) {
+      Object.assign(this, { zoom: o.zoom, sx: o.sx, sy: o.sy, pts: o.pts, seen: o.pts, det: o.det, old: null, resumed: Date.now(), searching: false, paused: false, state: 'aktiv' });
+      this.det.prev = null; this.det.stable = 0;
+      return this.onEvent({ type: 'found', again: true });
+    }
     // so weit heranzoomen, wie Board samt steckender Pfeile ins Bild passen (nie über die echte Auflösung hinaus)
     const box = Array.from({ length: 24 }, (_, i) => polar(R.edge, i * 15)).flatMap(([x, y]) => [d.out(x, y, 0), d.out(x, y, 150)]);
     const xs = box.map(p => this.sx + p[0] * this.k), ys = box.map(p => this.sy + p[1] * this.k), x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);

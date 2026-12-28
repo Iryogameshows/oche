@@ -1,6 +1,6 @@
 // Realistischere Messung: node test/lib/real.mjs <ansicht> <seed> <störung>
 import { Detector } from '../../app/js/vision.js'; import { scoreAt } from '../../app/js/board.js';
-import { camera, board, addDart, frame, rng } from './sim.js'; import { views } from './vision.js';
+import { camera, board, addDart, frame, rng, throwAt } from './sim.js'; import { views } from './vision.js';
 const [v, seed, kind = 'alles'] = process.argv.slice(2), on = k => kind === k || kind === 'alles';
 const W = 960, H = 720, r = rng(+seed), cam = camera(W, H, views[v]), bg = board(cam), n = s => (r() + r() + r() - 1.5) * s;
 const cols = [[225, 225, 225], [30, 60, 190], [20, 20, 22], [200, 30, 40], [240, 200, 20]];
@@ -16,7 +16,7 @@ const feed = (img, k) => { const out = []; for (let i = 0; i < k; i++) { t++; co
 const move = () => { if (on('wackeln')) { px = n(1.6); py = n(1.6); } if (on('licht')) g = 1 + n(.08); };
 feed(bg, 8); let N = 0, one = 0, ok = 0, none = 0, take = 0; const T = 5;
 for (let k = 0; k < T; k++) { let img = bg;
-  for (let i = 0; i < 3; i++) { const a = r() * 6.283, q = 165 * Math.sqrt(r()), d = { x: q * Math.cos(a), y: q * Math.sin(a), lean: [(r() - .5) * .3, (r() - .5) * .3 - .08], flight: cols[Math.floor(r() * 5)], shadow: [.35, .5] };
+  for (let i = 0; i < 3; i++) { const [tx, ty] = throwAt(r, 165), d = { x: tx, y: ty, lean: [(r() - .5) * .3, (r() - .5) * .3 - .08], flight: cols[Math.floor(r() * 5)], shadow: [.35, .5] };
     img = img.slice(); addDart(img, cam, d); move(); const e = feed(img, 9).filter(e => e.type === 'dart'), w = scoreAt(d.x, d.y); N++;
     if (!e.length) none++; if (e.length === 1) { one++; if (e[0].n === w.n && e[0].m === w.m) ok++; } }
   const hand = img.slice(); for (let y = 200; y < H; y++) for (let x = 300; x < 700; x++) for (let c = 0; c < 3; c++) hand[(y * W + x) * 3 + c] = [190, 140, 115][c];

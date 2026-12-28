@@ -56,3 +56,12 @@ export function frame(img, rand, noise = 4, gain = 1) {
   for (let i = 0; i < n; i++) { for (let c = 0; c < 3; c++) out[i * 4 + c] = img[i * 3 + c] * gain + table[k++ & 1048575] * noise; out[i * 4 + 3] = 255; }
   return out;
 }
+
+// Eine Stahlspitze (2,3 mm) kann nicht im Draht (1,4 mm) stecken: Abstand zur Drahtmitte mindestens 1,9 mm
+export function throwAt(rand, max) {
+  for (;;) {
+    const a = rand() * 6.283, r = max * Math.sqrt(rand()), x = r * Math.cos(a), y = r * Math.sin(a);
+    const deg = (Math.atan2(x, -y) * 180 / Math.PI + 369) % 18, spoke = Math.min(deg, 18 - deg) * Math.PI / 180 * r;
+    if ([6.35, 15.9, 99, 107, 162, 170].every(q => Math.abs(q - r) >= 1.9) && (r < 15.9 || r > 170 || spoke >= 1.9)) return [x, y];
+  }
+}

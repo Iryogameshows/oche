@@ -58,11 +58,16 @@ export class Detector {
     this.pose();
     this.reset();
   }
-  reset() { this.ref = this.empty = this.prev = null; this.darts = 0; this.stable = 0; this.big = 0; }
+  reset() { this.ref = this.empty = this.prev = null; this.darts = 0; this.marks = []; this.stable = 0; this.calm = 0; this.big = 0; }
 
   // Kameralage aus der Homographie: in welche Bildrichtung ragt ein Pfeil aus dem Board?
   pose() {
-    const { f, cx, cy } = this.lens, H = this.H;
+    const { cx, cy } = this.lens, H = this.H, big = Math.max(this.w, this.h);
+    // Brennweite aus der Verzerrung des Boards bestimmen (jedes Handy ist anders); von vorn geht das nicht, dann Schätzwert
+    const A = [H[0] - cx * H[6], H[3] - cy * H[6], H[6]], B = [H[1] - cx * H[7], H[4] - cy * H[7], H[7]];
+    const p1 = A[0] * B[0] + A[1] * B[1], q1 = A[2] * B[2], p2 = A[0] ** 2 + A[1] ** 2 - B[0] ** 2 - B[1] ** 2, q2 = A[2] ** 2 - B[2] ** 2;
+    const inv = -(p1 * q1 + p2 * q2) / (p1 * p1 + p2 * p2 || 1), sure = Math.hypot(p1, p2) / (A[0] ** 2 + A[1] ** 2 + B[0] ** 2 + B[1] ** 2) > 0.04;
+    const f = sure && inv > 0 ? Math.max(0.5 * big, Math.min(4 * big, Math.sqrt(1 / inv))) : this.lens.f;
     const col = k => [(H[k] - cx * H[k + 6]) / f, (H[k + 3] - cy * H[k + 6]) / f, H[k + 6]];
     const a = col(0), b = col(1), t = col(2);
     const l = 2 / (Math.hypot(...a) + Math.hypot(...b)) * Math.sign(t[2]);
@@ -103,7 +108,9 @@ export class Detector {
     const first = !this.prev;
     this.prev = cur;
     this.motion = moved / cur.length;
-    if (first || moved > Math.max(6, cur.length * 0.001)) { this.stable = 0; return null; }
+    // Leichte Dauerunruhe (Bildstabilisator, Autofokus, LED-Flimmern) darf das Auswerten nicht für immer blockieren
+    this.calm = !first && this.motion < 0.012 ? this.calm + 1 : 0;
+    if (first || moved > Math.max(6, cur.length * 0.001)) { this.stable = 0; if (this.calm < 12) return null; this.calm = 0; return this.evaluate(blur(px, this.w, this.h)); }
     this.stable++;
     if (this.stable !== 3 && this.stable % 10) return null; // schont Akku und langsame Handys
     return this.evaluate(blur(px, this.w, this.h));
@@ -144,15 +151,17 @@ export class Detector {
     const s2 = this.s ** 2, min = 130 * s2, max = 9500 * s2;
     if (this.darts) {
       const e = this.diff(cur, this.empty);
-      if (e.count < min * 0.8) {
-        this.ref = this.empty = cur; this.darts = 0; this.big = 0;
+      let gone = 0; for (const k of this.marks) if (!e.mask[k]) gone++;
+      // leer, wenn an allen Pfeilstellen wieder das nackte Board zu sehen ist; etwas Restunruhe ist erlaubt
+      if (e.count < min * 0.8 || (gone > 0.9 * this.marks.length && e.count < min * 5)) {
+        this.ref = this.empty = cur; this.darts = 0; this.marks = []; this.big = 0;
         return { type: 'takeout' };
       }
     }
     const d = this.diff(cur, this.ref);
     if (d.count > max) {
       if (++this.big < 4) return null;
-      this.ref = this.empty = cur; this.darts = 0; this.big = 0;
+      this.big = 0; // Referenz und gezählte Pfeile behalten, vielleicht steht nur jemand davor
       return { type: 'disturbed' };
     }
     this.big = 0;
@@ -171,7 +180,7 @@ export class Detector {
     const tip = this.tip(blob, cur, d.g);
     this.ref = cur;
     if (!tip) return null;
-    this.darts++;
+    this.darts++; for (const k of blob) this.marks.push(k);
     const [x, y] = project(this.inv, ...tip);
     return { type: 'dart', x, y, tip, ...scoreAt(x, y) };
   }
@@ -247,53 +256,73 @@ export class Detector {
     return main;
   }
 
+  // Spitze suchen: vom auffälligsten Teil (meist Flight) aus in Pfeilrichtung laufen, bis nichts mehr zu sehen ist.
+  // Hier ohne Schattenfilter, denn ein graues Barrel auf überstrahltem Weiß sieht genau wie ein Schatten aus.
   tip(blob, cur, g) {
-    const { w, s } = this, A = axis(blob, w);
-    const bins = Math.max(8, Math.round(A.len / 2)), acc = Array.from({ length: bins }, () => []);
-    for (const k of blob) {
-      const dx = k % w - A.mx, dy = ((k / w) | 0) - A.my;
-      const b = Math.min(bins - 1, Math.floor((dx * A.ux + dy * A.uy - A.lo) / A.len * bins));
-      acc[Math.max(0, b)].push(dx * A.uy - dy * A.ux);
+    const { w, h, s, ref } = this, A = axis(blob, w), pad = Math.ceil(170 * s);
+    const X0 = Math.max(2, Math.floor(A.mx - pad)), X1 = Math.min(w - 3, Math.ceil(A.mx + pad)), Y0 = Math.max(2, Math.floor(A.my - pad)), Y1 = Math.min(h - 3, Math.ceil(A.my + pad)), W = X1 - X0 + 1;
+    const D = new Float32Array(W * (Y1 - Y0 + 1)), Z = new Uint8Array(D.length); // Unterschied; Z = könnte Schatten sein
+    for (let y = Y0; y <= Y1; y++) for (let x = X0; x <= X1; x++) {
+      const i = (y * w + x) * 4, c = i + 1, edge = Math.abs(ref[c + 4] - ref[c - 4]) + Math.abs(ref[c + w * 4] - ref[c - w * 4]);
+      D[(y - Y0) * W + x - X0] = Math.max(0, Math.min(40, this.delta(cur, ref, i, g) - 7 - 0.2 * edge));
+      // auf überstrahltem Weiß zeichnet sich kein Schatten ab, dort ist Graues der Pfeil
+      if (Math.min(ref[i], ref[i + 1], ref[i + 2]) < 236 && this.shadow(cur, ref, i, g, 0.2)) Z[(y - Y0) * W + x - X0] = 1;
     }
-    const width = acc.map(v => v.length ? Math.max(...v) - Math.min(...v) + 1 : 0);
-    const part = Math.max(2, Math.round(bins * 0.35));
-    const mean = v => v.reduce((a, b) => a + b, 0) / v.length;
-    const wLo = mean(width.slice(0, part)), wHi = mean(width.slice(-part));
-    // erwartete Richtung Spitze -> Flight
-    const [bx, by] = project(this.inv, A.mx, A.my);
-    const p0 = this.out(bx, by, 0), p1 = this.out(bx, by, 100);
-    const ex = p1[0] - p0[0], ey = p1[1] - p0[1], el = Math.hypot(ex, ey);
-    const cos = (ex * A.ux + ey * A.uy) / (el || 1), trust = Math.min(1, el / (40 * s));
-    const loIsTip = 2 * (wHi - wLo) / (wHi + wLo) + 4 * cos * trust > 0;
-
-    // Gerade durch die schmale Hälfte, dann entlang dieser Geraden bis zum Ende laufen
-    const pts = [];
-    for (let i = 0; i < bins; i++) {
-      const j = loIsTip ? i : bins - 1 - i;
-      if (i < bins * 0.5 && acc[j].length) {
-        const v = acc[j];
-        pts.push([(j + 0.5) / bins * A.len + A.lo, (Math.max(...v) + Math.min(...v)) / 2]);
+    const at = (x, y) => { x = Math.round(x) - X0; y = Math.round(y) - Y0; return x < 0 || y < 0 || x >= W || y > Y1 - Y0 ? 0 : D[y * W + x]; };
+    // Fußpunkt und Richtung aus der Kameralage
+    let [bx, by] = project(this.inv, A.mx, A.my);
+    for (let k = 0; k < 6; k++) { const a = project(this.inv, ...this.out(bx, by, 100)), c = project(this.inv, A.mx, A.my); bx += c[0] - a[0]; by += c[1] - a[1]; }
+    const p0 = this.out(bx, by, 0), p1 = this.out(bx, by, 150), len = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) || 1, base = Math.atan2(p0[1] - p1[1], p0[0] - p1[0]);
+    const reach = Math.min(1.25 * len, pad), side = Math.max(3, 6.5 * s);
+    let best = null;
+    const smooth = (x, y) => { x -= X0; y -= Y0; const a = Math.floor(x), b = Math.floor(y); if (a < 0 || b < 0 || a >= W - 1 || b >= Y1 - Y0) return 0; const u = x - a, v = y - b, k = b * W + a; return (D[k] * (1 - u) + D[k + 1] * u) * (1 - v) + (D[k + W] * (1 - u) + D[k + W + 1] * u) * v; };
+    const scan = (d0, d1, dd, o0, o1, od, at) => { for (let da = d0; da <= d1; da += dd) {
+      const th = base + da * Math.PI / 180, ux = Math.cos(th), uy = Math.sin(th);
+      for (let o = o0; o <= o1; o += od) {
+        let sum = 0, end = 0, gap = 0, run = 0, score = 0, first = null;
+        const ox = A.mx - uy * o, oy = A.my + ux * o;
+        for (let t = -0.3 * len; t < reach; t++) {
+          const x = ox + ux * t, y = oy + uy * t;
+          const c = (at(x, y) * 2 + at(x - uy, y + ux) + at(x + uy, y - ux)) / 4, b = Math.min(at(x - uy * side, y + ux * side), at(x + uy * side, y - ux * side));
+          sum += Math.min(c, 22) - 0.6 * Math.min(b, 22);
+          if (c > 3.5) { run++; if (run >= 4 * s) {
+            if (first === null) first = t - run;
+            // ein unsichtbarer Schaft darf eine große Lücke lassen, hinter einem schon vollständigen Pfeil kommt aber nichts mehr
+            if (t - first < 1.35 * len && gap < (end - first > 0.85 * len ? 9 : 55) * s) { end = t; score = sum; gap = 0; }
+          } } else { gap++; if (gap > 2) run = 0; }
+        }
+        score -= 0.12 * Math.abs(da) * s; // im Zweifel die erwartete Richtung
+        if (!best || score > best.score) best = { score, end, ox, oy, ux, uy, da, o };
       }
+    } };
+    scan(-30, 30, 1.5, -10 * s, 10 * s, 1, at);
+    if (best) { const { da, o } = best; best = null; scan(da - 1.5, da + 1.5, 0.3, o - 1.5, o + 1.5, 0.5, smooth); } // fein nachstellen
+    if (!best || best.score < 60 * s) return null;
+    // Hinter der Spitze kann in gleicher Richtung der Schatten weiterlaufen. Ist der Pfeil ohne schattenartige
+    // Stellen schon lang genug, endet er dort; sonst gehört Graues dazu, aber nur bis zur üblichen Länge.
+    const { ox, oy, ux, uy } = best, zat = (x, y) => { x = Math.round(x) - X0; y = Math.round(y) - Y0; return x >= 0 && y >= 0 && x < W && y <= Y1 - Y0 && Z[y * W + x]; };
+    let from = null, solid = null, run = 0, hard = 0;
+    for (let t = -0.45 * len; t <= best.end; t++) {
+      const x = ox + ux * t, y = oy + uy * t, on = (at(x, y) * 2 + at(x - uy, y + ux) + at(x + uy, y - ux)) / 4 > 3.5;
+      run = on ? run + 1 : 0; if (from === null && run >= 4 * s) from = t - run + 1;
+      const real = on && [0, -1, 1].some(o => at(x - uy * o, y + ux * o) > 3.5 && !zat(x - uy * o, y + ux * o));
+      hard = real ? hard + 1 : 0; if (hard >= 3) solid = t;
     }
-    if (pts.length < 3) return null;
-    let line = fit(pts);
-    const good = pts.filter(p => Math.abs(line(p[0]) - p[1]) < 2.5 * s);
-    if (good.length > 3) line = fit(good);
-    const at = t => { const o = line(t); return [A.mx + t * A.ux + o * A.uy, A.my + t * A.uy - o * A.ux]; };
-    const dir = loIsTip ? -1 : 1;
-    let t = loIsTip ? A.lo : A.lo + A.len, gap = 0, end = t;
-    for (let i = 0; i < 22 * s && gap < 3; i++) {
-      t += dir;
-      const [x, y] = at(t).map(Math.round);
-      if (x < 2 || y < 2 || x > w - 3 || y > this.h - 3) break;
-      let hit = false;
-      for (let o = -1; o <= 1; o++) {
-        const k = ((y + Math.round(-A.ux * o)) * w + x + Math.round(A.uy * o)) * 4;
-        if (this.delta(cur, this.ref, k, g) > 15 && !this.shadow(cur, this.ref, k, g, 0.22)) hit = true;
-      }
-      if (hit) { end = t; gap = 0; } else gap++;
+    let end = best.end;
+    if (from !== null) {
+      if (solid !== null && solid - from > 0.8 * len) end = solid;
+      else end = Math.min(end, from + 1.3 * len);
     }
-    return at(end - dir); // der 3x3-Weichzeichner verbreitert den Pfeil um einen Pixel
+    this.info = { len: (best.end - from) / len, solid: (solid - from) / len };
+    // seitlich genau: Schwerpunkt quer zum Pfeil auf den letzten Zentimetern, als Gerade bis zur Spitze verlängert
+    let n = 0, mt = 0, mq = 0; const P = [];
+    for (let t = end - 32 * s; t <= end; t++) {
+      let m = 0, q = 0; for (let o = -4; o <= 4; o += 0.5) { const v = smooth(ox + ux * t - uy * o, oy + uy * t + ux * o); m += v; q += v * o; }
+      if (m > 20) { const k = Math.min(m, 120); P.push([t, q / m, k]); n += k; mt += k * t; mq += k * q / m; }
+    }
+    let shift = 0;
+    if (P.length > 6) { mt /= n; mq /= n; let a = 0, b = 0; for (const [t, q, k] of P) { a += k * (t - mt) * (q - mq); b += k * (t - mt) ** 2; } shift = Math.max(-2.5, Math.min(2.5, mq + a / b * (end - mt))); }
+    return [ox + ux * end - uy * shift, oy + uy * end + ux * shift];
   }
 }
 
@@ -307,14 +336,6 @@ function axis(px, w) {
   for (const k of px) { const t = (k % w - mx) * ux + (((k / w) | 0) - my) * uy; if (t < lo) lo = t; if (t > hi) hi = t; }
   return { mx, my, ux, uy, lo, len: hi - lo + 1 };
 }
-function fit(p) {
-  const n = p.length, mt = p.reduce((a, q) => a + q[0], 0) / n, mo = p.reduce((a, q) => a + q[1], 0) / n;
-  let a = 0, b = 0;
-  for (const [t, o] of p) { a += (t - mt) * (o - mo); b += (t - mt) ** 2; }
-  const k = b ? a / b : 0;
-  return t => mo + k * (t - mt);
-}
-
 // Rot-Grün-Wert -1 (grün) bis 1 (rot), unabhängig von der Helligkeit
 export const redGreen = (px, i) => Math.max(-1, Math.min(1, 2.4 * (px[i] - px[i + 1]) / (px[i] + px[i + 1] + 40)));
 

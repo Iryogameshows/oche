@@ -1,6 +1,6 @@
 import test from 'node:test'; import assert from 'node:assert/strict';
 import { Detector } from '../../app/js/vision.js'; import { scoreAt } from '../../app/js/board.js';
-import { camera, board, addDart, frame, rng } from './sim.js';
+import { camera, board, addDart, frame, rng, throwAt } from './sim.js';
 export const views = { rechts: [330, -120, 520], links: [-350, 60, 520], oben: [40, -400, 480], unten: [60, 380, 500] };
 const flights = [[225, 225, 225], [30, 60, 190], [20, 20, 22], [200, 30, 40], [240, 200, 20]];
 export function run(pos, seed, { turns = 12, shadow = true, jitter = 0 } = {}) {
@@ -12,7 +12,7 @@ export function run(pos, seed, { turns = 12, shadow = true, jitter = 0 } = {}) {
   for (let t = 0; t < turns; t++) {
     let img = bg.slice();
     for (let i = 0; i < 3; i++) {
-      const a = r() * 6.283, q = 172 * Math.sqrt(r()), d = { x: q * Math.cos(a), y: q * Math.sin(a), lean: [(r() - .5) * .3, (r() - .5) * .3 - .08], flight: flights[Math.floor(r() * 5)], shadow: shadow ? [.35, .5] : null };
+      const [tx, ty] = throwAt(r, 172), d = { x: tx, y: ty, lean: [(r() - .5) * .3, (r() - .5) * .3 - .08], flight: flights[Math.floor(r() * 5)], shadow: shadow ? [.35, .5] : null };
       img = img.slice(); addDart(img, cam, d);
       const e = feed(img).filter(e => e.type === 'dart'); res.n++;
       const want = scoreAt(d.x, d.y);
