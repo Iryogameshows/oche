@@ -12,6 +12,34 @@ export function blur(src, w, h) { // 3x3-Mittelwert auf RGBA
   return out;
 }
 
+// Zwei Graubilder zur Deckung bringen (Lucas-Kanade, affin, robust gegen Hand und Pfeile).
+// Ergebnis d: Punkt (x,y) in ref liegt in cur bei x+d0+d1*u+d2*v, y+d3+d4*u+d5*v
+function register(ref, cur, w, box, step, d, affine, rounds) {
+  const [x0, y0, x1, y1] = box, cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, sc = 2 / Math.max(x1 - x0, y1 - y0), n = affine ? 6 : 2, P = [];
+  for (let y = y0 + 2; y < y1 - 2; y += step) for (let x = x0 + 2; x < x1 - 2; x += step) {
+    const k = y * w + x, gx = (ref[k + 1] - ref[k - 1]) / 2, gy = (ref[k + w] - ref[k - w]) / 2;
+    if (Math.abs(gx) + Math.abs(gy) > 5) P.push(k, x, y, gx, gy);
+  }
+  if (P.length < 5 * 60) return d;
+  for (let q = 0; q < rounds; q++) {
+    const M = Array.from({ length: n }, () => new Float64Array(n + 1)), tol = q < 2 ? 40 : 14, J = new Float64Array(n);
+    for (let i = 0; i < P.length; i += 5) {
+      const u = (P[i + 1] - cx) * sc, v = (P[i + 2] - cy) * sc, x = P[i + 1] + d[0] + d[1] * u + d[2] * v, y = P[i + 2] + d[3] + d[4] * u + d[5] * v;
+      const ix = Math.floor(x), iy = Math.floor(y); if (ix < x0 || iy < y0 || ix >= x1 || iy >= y1) continue;
+      const fx = x - ix, fy = y - iy, k = iy * w + ix;
+      const e = (cur[k] * (1 - fx) + cur[k + 1] * fx) * (1 - fy) + (cur[k + w] * (1 - fx) + cur[k + w + 1] * fx) * fy - ref[P[i]];
+      const wt = 1 / (1 + (e / tol) ** 2) ** 2, gx = P[i + 3], gy = P[i + 4];
+      if (affine) { J[0] = gx; J[1] = gx * u; J[2] = gx * v; J[3] = gy; J[4] = gy * u; J[5] = gy * v; } else { J[0] = gx; J[1] = gy; }
+      for (let a = 0; a < n; a++) { for (let b = a; b < n; b++) M[a][b] += wt * J[a] * J[b]; M[a][n] -= wt * J[a] * e; }
+    }
+    for (let a = 0; a < n; a++) { for (let b = 0; b < a; b++) M[a][b] = M[b][a]; M[a][a] += 1e-3 + M[a][a] * 1e-6; }
+    for (let c = 0; c < n; c++) for (let a = 0; a < n; a++) if (a !== c) { const m = M[a][c] / M[c][c]; for (let b = c; b <= n; b++) M[a][b] -= m * M[c][b]; }
+    const g = M.map((m, i) => m[n] / m[i]); if (!g.every(Number.isFinite)) return d;
+    if (affine) for (let a = 0; a < 6; a++) d[a] += g[a]; else { d[0] += g[0]; d[3] += g[1]; }
+  }
+  return d;
+}
+
 export class Detector {
   constructor(w, h, pts, lens) { // lens: Brennweite und Bildmitte, falls nur ein Ausschnitt verwendet wird
     this.w = w; this.h = h;
@@ -62,18 +90,57 @@ export class Detector {
       cur[by * bw + bx] = v / 64;
     }
     let moved = 0;
-    if (this.prev) for (let i = 0; i < cur.length; i++) if (Math.abs(cur[i] - this.prev[i]) > 9) moved++;
+    if (this.prev) for (let y = 1; y < bh - 1; y++) {
+      const p = this.prev, q = []; // Helligkeit je Zeile angleichen (Lampenflackern läuft als Streifen durchs Bild)
+      for (let x = 0; x < bw; x += 2) q.push((cur[y * bw + x] + 4) / (p[y * bw + x] + 4));
+      const g = q.sort((a, b) => a - b)[q.length >> 1];
+      for (let x = 1; x < bw - 1; x++) {
+        const i = y * bw + x, c = cur[i] / g;
+        const lo = Math.min(p[i], p[i - 1], p[i + 1], p[i - bw], p[i + bw]), hi = Math.max(p[i], p[i - 1], p[i + 1], p[i - bw], p[i + bw]);
+        if (c < lo - 8 || c > hi + 8) moved++;
+      }
+    }
     const first = !this.prev;
     this.prev = cur;
     this.motion = moved / cur.length;
-    if (first || moved > Math.max(4, cur.length * 0.0006)) { this.stable = 0; return null; }
+    if (first || moved > Math.max(6, cur.length * 0.001)) { this.stable = 0; return null; }
     this.stable++;
-    if (this.stable !== 3 && this.stable % 12) return null;
+    if (this.stable !== 3 && this.stable % 10) return null; // schont Akku und langsame Handys
     return this.evaluate(blur(px, this.w, this.h));
+  }
+
+  // Bild auf die Referenz legen: Lage (Wackeln, Autofokus) und Helligkeit (Belichtung, Flackern)
+  align(cur) {
+    const { w, x0, x1, y0, y1, ref } = this, W = x1 - x0 + 1, H = y1 - y0 + 1;
+    const gray = a => { const o = new Float32Array(W * H); for (let y = 0; y < H; y++) for (let x = 0, i = ((y + y0) * w + x0) * 4; x < W; x++, i += 4) o[y * W + x] = (a[i] + 2 * a[i + 1] + a[i + 2]) / 4; return o; };
+    const small = a => { const ww = W >> 2, o = new Float32Array(ww * (H >> 2)); for (let y = 0; y < H >> 2; y++) for (let x = 0; x < ww; x++) { let v = 0; for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) v += a[(y * 4 + j) * W + x * 4 + i]; o[y * ww + x] = v / 16; } return o; };
+    const R0 = gray(ref); let C = gray(cur);
+    const rows = c => { // Helligkeitsfaktor je Zeile, geglättet
+      const B = 8, m = [];
+      for (let b = 0; b * B < H; b++) { const q = []; for (let y = b * B; y < Math.min(H, b * B + B); y += 2) for (let x = 0; x < W; x += 5) { const k = y * W + x; if (R0[k] > 22 && c[k] > 12 && c[k] < 250) q.push(R0[k] / c[k]); } q.sort((i, j) => i - j); m.push(q.length > 30 ? q[q.length >> 1] : m.at(-1) ?? 1); }
+      return y => { const t = Math.max(0, Math.min(m.length - 1.001, y / B - 0.5)), i = Math.floor(t); return m[i] + (m[Math.min(i + 1, m.length - 1)] - m[i]) * (t - i); };
+    };
+    const lit = f => { const o = new Float32Array(C.length); for (let y = 0; y < H; y++) { const g = f(y); for (let x = 0; x < W; x++) o[y * W + x] = C[y * W + x] * g; } return o; };
+    const N = lit(rows(C)), ww = W >> 2, hh = H >> 2;
+    let d = register(small(R0), small(N), ww, [0, 0, ww - 1, hh - 1], 1, [0, 0, 0, 0, 0, 0], false, 8);
+    d = register(R0, N, W, [0, 0, W - 1, H - 1], 3, d.map(v => v * 4), true, 6);
+    this.shift = Math.hypot(d[0], d[3]);
+    const out = new Uint8ClampedArray(cur.length), cx = (W - 1) / 2, cy = (H - 1) / 2, sc = 2 / Math.max(W - 1, H - 1);
+    const place = (x, y) => { const u = (x - cx) * sc, v = (y - cy) * sc; return [Math.max(0, Math.min(W - 1.01, x + d[0] + d[1] * u + d[2] * v)), Math.max(0, Math.min(H - 1.01, y + d[3] + d[4] * u + d[5] * v))]; };
+    const M = new Float32Array(W * H * 3), G = new Float32Array(W * H);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const [px, py] = place(x, y), ix = px | 0, iy = py | 0, fx = px - ix, fy = py - iy, i = ((iy + y0) * w + ix + x0) * 4, j = i + w * 4, k = y * W + x;
+      for (let c = 0; c < 3; c++) M[k * 3 + c] = (cur[i + c] * (1 - fx) + cur[i + 4 + c] * fx) * (1 - fy) + (cur[j + c] * (1 - fx) + cur[j + 4 + c] * fx) * fy;
+      G[k] = (M[k * 3] + 2 * M[k * 3 + 1] + M[k * 3 + 2]) / 4;
+    }
+    const f = rows(G);
+    for (let y = 0; y < H; y++) { const g = f(y); for (let x = 0; x < W; x++) { const k = (y * W + x) * 3, i = ((y + y0) * w + x + x0) * 4; for (let c = 0; c < 3; c++) out[i + c] = M[k + c] * g; } }
+    return out;
   }
 
   evaluate(cur) {
     if (!this.ref) { this.ref = this.empty = cur; return { type: 'ready' }; }
+    cur = this.align(cur);
     const s2 = this.s ** 2, min = 130 * s2, max = 9500 * s2;
     if (this.darts) {
       const e = this.diff(cur, this.empty);
@@ -136,7 +203,9 @@ export class Detector {
     let count = 0;
     for (let y = this.y0; y <= this.y1; y++) for (let x = this.x0; x <= this.x1; x++) {
       const k = y * this.w + x;
-      if (this.delta(a, b, k * 4, g) > 26 && !this.shadow(a, b, k * 4, g)) { mask[k] = 1; count++; }
+      const i = k * 4 + 1, edge = Math.abs(b[i + 4] - b[i - 4]) + Math.abs(b[i + this.w * 4] - b[i - this.w * 4]);
+      if (this.delta(a, b, k * 4, g) > 26 + 0.22 * edge && // an Drähten etwas toleranter
+         !this.shadow(a, b, k * 4, g)) { mask[k] = 1; count++; }
     }
     return { mask, count, g };
   }
