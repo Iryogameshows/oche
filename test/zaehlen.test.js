@@ -22,3 +22,7 @@ test('Ringe werden am Board ausgemessen', () => {
   const { cam, bg } = setup(), q = ringRadii(frame(bg, rng(1)), 960, 720, homography(CAL, cam.pts));
   [99, 107, 162, 170].forEach((v, i) => assert.ok(Math.abs(q[i] - v) < 0.7, q.join()));
 });
+test('Ein kleiner Fleck ist kein Pfeil, der nächste echte Pfeil zählt trotzdem', () => {
+  const { bg, ev, feed, dart } = setup(), spot = img => { const o = img.slice(); for (let y = 300; y < 312; y++) for (let x = 560; x < 572; x++) for (let c = 0; c < 3; c++) o[(y * 960 + x) * 3 + c] = [48, 96, 224][c]; return o; };
+  feed(spot(bg), 40); assert.deepEqual(ev, ['ready']); feed(spot(dart(bg, 0, -60)), 12); assert.deepEqual(ev, ['ready', '20']);
+});
