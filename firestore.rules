@@ -1,0 +1,36 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+    // Jedes Spiel wird genau einmal angelegt und danach nie geändert
+    match /games/{gid} {
+      allow read: if true;
+      allow create: if gid.matches('^[0-9a-f]{16}$')
+        && request.resource.data.keys().hasOnly(['at', 'game', 'names', 'winner'])
+        && request.resource.data.at == request.time
+        && request.resource.data.game in ['x01', 'cricket', 'clock']
+        && request.resource.data.names is list && request.resource.data.names.size() <= 8
+        && request.resource.data.winner is string && request.resource.data.winner.size() <= 18;
+    }
+    // Spielerwerte dürfen nur zusammen mit einem neuen Spiel und nur in plausiblen Schritten wachsen
+    match /players/{key} {
+      allow read: if true;
+      allow create, update: if ok();
+      function old(f) { return resource == null ? 0 : resource.data[f]; }
+      function plus(f, max) {
+        return request.resource.data[f] is int
+          && request.resource.data[f] >= old(f) && request.resource.data[f] <= old(f) + max;
+      }
+      function ok() {
+        let d = request.resource.data;
+        let g = /databases/$(db)/documents/games/$(d.last);
+        return d.keys().hasOnly(['name', 'last', 'games', 'wins', 'darts', 'points', 'best', 'n180'])
+          && d.name is string && d.name.size() > 0 && d.name.size() <= 18
+          && d.last is string && !exists(g) && existsAfter(g)
+          && d.games == old('games') + 1
+          && plus('wins', 1) && plus('darts', 3000) && plus('points', 7000) && plus('n180', 40)
+          && d.points - old('points') <= 60 * (d.darts - old('darts'))
+          && d.best is int && d.best >= old('best') && d.best <= 180;
+      }
+    }
+  }
+}
