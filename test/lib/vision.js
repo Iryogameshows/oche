@@ -7,7 +7,7 @@ export function run(pos, seed, { turns = 12, shadow = true, jitter = 0 } = {}) {
   const r = rng(seed), cam = camera(960, 720, pos), bg = board(cam);
   const det = new Detector(960, 720, cam.pts.map(p => p.map(v => v + (r() - .5) * 2 * jitter)));
   const res = { n: 0, seen: 0, right: 0, err: [], takeout: 0, turns, wrong: [] };
-  const feed = (img, k = 5) => { const o = []; for (let i = 0; i < k; i++) { const e = det.process(frame(img, r, 4, 1 + (r() - .5) * .02)); if (e) o.push(e); } return o; };
+  const feed = (img, k = 7) => { const o = []; for (let i = 0; i < k; i++) { const e = det.process(frame(img, r, 4, 1 + (r() - .5) * .02)); if (e) o.push(e); } return o; };
   feed(bg);
   for (let t = 0; t < turns; t++) {
     let img = bg.slice();
