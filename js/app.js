@@ -13,7 +13,7 @@ let voice = store.get('voice', true);
 const GAMES = { x01: 'X01', cricket: 'Cricket', clock: 'Rund um die Uhr' };
 const blank = () => ({ host: me, players: [], cfg: { game: 'x01', start: 501, out: 'double', legs: 1 }, boards: 'one', on: false, gid: '', events: [], online: [] });
 let room = { ...blank(), ...store.get('room', {}), host: me, online: [] };
-let net = null, netState = '', view = 'main', sheetFor = null, S = null, camMsg = '', drag = -1, wake = null;
+let net = null, netState = '', view = 'main', sheetFor = null, S = null, camMsg = '', drag = -1, manual = false, found = false, wake = null;
 
 const cam = new Camera($('#cam'), onCamera);
 const isHost = () => room.host === me;
@@ -100,14 +100,40 @@ function leaveRoom() {
 const link = () => location.href.split('#')[0] + '#' + room.code;
 
 /* ---------- Kamera ---------- */
+const GUIDE = {
+  none: 'Ich sehe kein Board. Richte die Kamera auf die Scheibe.', dark: 'Zu dunkel. Mach mehr Licht an.',
+  unclear: 'Board nicht klar zu sehen. Steht etwas davor oder spiegelt das Licht?',
+  top: 'Oben abgeschnitten. Kamera etwas nach oben.', bottom: 'Unten abgeschnitten. Kamera etwas nach unten.',
+  left: 'Links abgeschnitten. Kamera etwas nach links.', right: 'Rechts abgeschnitten. Kamera etwas nach rechts.',
+  close: 'Zu nah. Etwas weiter weg.', far: 'Näher ran.', flat: 'Zu gerade davor. Stell die Kamera mehr zur Seite.',
+  steep: 'Zu schräg. Stell die Kamera mehr vor das Board.', hold: 'Gut so. Kurz stillhalten.',
+};
+const guide = { code: '', seen: 0, said: '', at: 0 };
+function showGuide(code) { // erst melden, wenn der Hinweis zweimal hintereinander kommt, damit er nicht flackert
+  guide.seen = code === guide.code ? guide.seen + 1 : 1; guide.code = code;
+  if (guide.seen < 2 && camMsg) return;
+  const now = Date.now();
+  if ((code !== guide.said && now - guide.at > 2500) || now - guide.at > 12000) { say(GUIDE[code]); guide.said = code; guide.at = now; }
+  if (camMsg === GUIDE[code]) return;
+  camMsg = GUIDE[code];
+  const g = $('#guide'); if (g) g.textContent = camMsg; else render();
+}
 function onCamera(e) {
-  if (e.type === 'rotated' && view === 'cam') return showZoom();
+  if (e.type === 'guide') return showGuide(e.code);
+  if (e.type === 'found') {
+    camMsg = 'Kamera zählt mit'; guide.said = ''; say('Board erkannt. Los geht\'s.');
+    if (view !== 'cam') return render();
+    found = true; const g = $('#guide'); if (g) { g.textContent = 'Board erkannt. Los geht\'s.'; g.classList.add('ok'); }
+    setTimeout(() => { if (view === 'cam' && found) { view = 'main'; found = false; render(); } }, 2200);
+    return;
+  }
+  if (e.type === 'disturbed') { cam.search(); camMsg = 'Kamera hat sich bewegt. Ich suche das Board neu.'; return render(); }
+  if (e.type === 'rotated' && (cam.searching || view === 'cam')) return showZoom();
   if (e.type === 'lost' || e.type === 'rotated') {
     toast(e.type === 'lost' ? 'Die Kamera wurde beendet. Bitte neu starten.' : 'Bild gedreht. Bitte das Board neu einrichten.');
     return render();
   }
   if (e.type === 'ready') { camMsg = 'Kamera zählt mit'; return render(); }
-  if (e.type === 'disturbed') { camMsg = 'Bild stark verändert. Sitzt die Kamera noch richtig?'; return render(); }
   camMsg = 'Kamera zählt mit';
   if (!S || S.winner !== null) return;
   if (e.type === 'dart') act({ op: 'dart', gid: room.gid, cam: true, d: { n: e.n, m: e.m, x: e.x, y: e.y } });
@@ -115,7 +141,7 @@ function onCamera(e) {
 }
 async function openCamera(dev) {
   fingers.clear(); drag = -1;
-  try { await cam.open(dev); view = 'cam'; cam.devices = await cam.list(); render(); keepAwake(); requestAnimationFrame(drawCal); }
+  try { await cam.open(dev); view = 'cam'; shown = ''; found = false; camMsg = ''; if (!manual) cam.search(); cam.devices = await cam.list(); render(); keepAwake(); requestAnimationFrame(drawCal); }
   catch (e) {
     toast({ NotAllowedError: 'Kein Zugriff auf die Kamera. Erlaube sie in den Browser-Einstellungen für diese Seite.', NotFoundError: 'Dieses Gerät hat keine Kamera. Nimm ein Handy oder tippe die Würfe aufs Board.', NotReadableError: 'Die Kamera wird gerade von einer anderen App benutzt.', Insecure: 'Die Kamera geht nur über eine https-Adresse.' }[e.name] || 'Die Kamera ließ sich nicht starten.');
     render();
@@ -127,17 +153,17 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden && (r
 function drawCal() {
   const c = $('#cal'); if (view !== 'cam' || !c || cam.state === 'aus') return;
   if (c.width !== cam.w || c.height !== cam.h) { c.width = cam.w; c.height = cam.h; }
-  const g = c.getContext('2d'), H = homography(CAL, cam.pts);
+  const g = c.getContext('2d'), H = (manual || cam.seen) && homography(CAL, cam.pts);
   cam.draw(g);
   if (H) {
     const path = (pts, close) => { g.beginPath(); pts.forEach((p, i) => { const q = project(H, ...p); i ? g.lineTo(...q) : g.moveTo(...q); }); if (close) g.closePath(); g.stroke(); };
-    g.lineWidth = 1.5; g.strokeStyle = '#00f0ff';
+    g.lineWidth = found ? 3 : 1.5; g.strokeStyle = found ? '#63ff9a' : '#00f0ff';
     for (const r of [R.bull, R.outer, R.t0, R.t1, R.d0, R.d1]) path(Array.from({ length: 72 }, (_, i) => polar(r, i * 5)), true);
     for (let a = 9; a < 360; a += 18) path([polar(R.outer, a), polar(R.d1, a)]);
     g.fillStyle = '#00f0ff'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.font = '700 22px Sans,sans-serif';
     for (const [n, a] of [[20, 0], [6, 90], [3, 180], [11, 270]]) g.fillText(n, ...project(H, ...polar(192, a)));
   }
-  cam.pts.forEach(([x, y], i) => { g.beginPath(); g.arc(x, y, 15, 0, 7); g.lineWidth = 4; g.strokeStyle = i === drag ? '#fff' : '#ffe600'; g.stroke(); });
+  if (manual) cam.pts.forEach(([x, y], i) => { g.beginPath(); g.arc(x, y, 15, 0, 7); g.lineWidth = 4; g.strokeStyle = i === drag ? '#fff' : '#ffe600'; g.stroke(); });
   if (drag >= 0) { // Lupe in der gegenüberliegenden Ecke
     const [x, y] = cam.pts[drag], r = Math.min(c.width, c.height) * 0.19, z = 4, cx = x < c.width / 2 ? c.width - r - 8 : r + 8, cy = r + 8;
     const k = cam.k, q = r / z;
@@ -157,7 +183,7 @@ const fingers = new Map(); // Finger auf dem Kamerabild: einer zieht oder versch
 const setZoom = (z, x = cam.w / 2, y = cam.h / 2) => { cam.zoomAt(z, x, y); showZoom(); };
 const showZoom = () => { const i = $('#zoom'); if (i) { i.value = cam.zoom; $('#zoomv').textContent = f1(cam.zoom) + '×'; } };
 app.addEventListener('pointerdown', e => {
-  if (e.target.id !== 'cal') return;
+  if (e.target.id !== 'cal' || !manual) return;
   const p = calPos(e); fingers.set(e.pointerId, p); e.target.setPointerCapture(e.pointerId);
   if (fingers.size > 1) { drag = -1; return; }
   const d = cam.pts.map(q => Math.hypot(q[0] - p[0], q[1] - p[1])), i = d.indexOf(Math.min(...d));
@@ -177,7 +203,7 @@ app.addEventListener('pointermove', e => {
   cam.pts[drag] = [Math.max(0, Math.min(cam.w, p[0] + grabOff[0])), Math.max(0, Math.min(cam.h, p[1] + grabOff[1]))];
 });
 for (const t of ['pointerup', 'pointercancel']) app.addEventListener(t, e => { fingers.delete(e.pointerId); drag = -1; });
-app.addEventListener('wheel', e => { if (e.target.id === 'cal') { e.preventDefault(); setZoom(cam.zoom * Math.exp(-e.deltaY / 400), ...calPos(e)); } }, { passive: false });
+app.addEventListener('wheel', e => { if (e.target.id === 'cal' && manual) { e.preventDefault(); setZoom(cam.zoom * Math.exp(-e.deltaY / 400), ...calPos(e)); } }, { passive: false });
 app.addEventListener('input', e => { if (e.target.id === 'zoom') setZoom(+e.target.value, ...centerPts()); });
 const centerPts = () => [0, 1].map(c => cam.pts.reduce((a, p) => a + p[c], 0) / 4);
 
@@ -234,8 +260,8 @@ function homeView() {
   </section></div>`;
 }
 function camBar() {
-  const a = cam.state === 'aktiv', bad = a && camMsg.startsWith('Bild');
-  return `<div class="cams"><i class="${bad ? 'bad' : a ? 'on' : ''}"></i><span>${a ? camMsg : cam.state === 'bereit' ? 'Board noch nicht eingerichtet' : 'Kamera ist aus'}</span><button class="bare" data-a="cam">${a ? 'Neu einrichten' : 'Kamera einrichten'}</button>${cam.state !== 'aus' ? '<button class="bare" data-a="camoff">Aus</button>' : ''}</div>`;
+  const a = cam.state === 'aktiv', bad = cam.state === 'sucht';
+  return `<div class="cams"><i class="${bad ? 'bad' : a ? 'on' : ''}"></i><span>${a || bad ? camMsg || 'Suche das Board …' : cam.state === 'bereit' ? 'Board noch nicht eingerichtet' : 'Kamera ist aus'}</span><button class="bare" data-a="cam">${a ? 'Neu einrichten' : 'Kamera einrichten'}</button>${cam.state !== 'aus' ? '<button class="bare" data-a="camoff">Aus</button>' : ''}</div>`;
 }
 const main = (p) => room.cfg.game === 'x01' ? p.rem : room.cfg.game === 'cricket' ? p.pts : p.target > 21 ? '✓' : p.target === 21 ? 'Bull' : p.target;
 
@@ -260,12 +286,17 @@ function playView() {
   </section></div>`;
 }
 function camView() {
+  const devs = cam.devices?.length > 1 ? `<select id="devs" aria-label="Kamera wählen">${cam.devices.map((d, i) => `<option value="${esc(d.deviceId)}" ${d.deviceId === cam.deviceId ? 'selected' : ''}>${esc(d.label || 'Kamera ' + (i + 1))}</option>`).join('')}</select>` : '';
+  if (!manual) return `<div class="cal auto"><p id="guide" role="status" aria-live="polite">${camMsg || 'Suche das Board …'}</p>
+    <canvas id="cal" width="${cam.w}" height="${cam.h}" aria-label="Kamerabild"></canvas>
+    <div class="stack"><p class="note">Zieh alle Pfeile aus dem Board und stell das Handy fest hin, schräg davor. Die App findet das Board selbst und startet, sobald alles passt.</p>${devs}
+    <div class="bar"><button data-a="camback">Abbrechen</button><button class="bare" data-a="manual">Von Hand einrichten</button></div></div></div>`;
   return `<div class="cal"><div class="stack"><h2>Board einrichten</h2>
     <ol class="note"><li>Handy fest hinstellen, schräg vor dem Board, etwa 50 bis 80 cm entfernt. Das ganze Board muss im Bild sein, die Pfeile stecken noch nicht. Ist es klein, zoom mit zwei Fingern heran.</li><li>Zieh die gelben Kreise auf den äußeren Doppeldraht, genau zwischen ${CAL_NAMES.join(', ')}.</li><li>Tippe auf „Genau ausrichten“. Die blauen Linien sollen auf den Drähten liegen.</li></ol></div>
     <canvas id="cal" width="${cam.w}" height="${cam.h}" aria-label="Kamerabild mit vier verschiebbaren Punkten"></canvas>
     <div class="stack"><label class="row">Zoom<input class="grow" type="range" id="zoom" min="1" max="${MAX_ZOOM}" step="0.05" value="${cam.zoom}"><output id="zoomv">${f1(cam.zoom)}×</output></label>
-    ${cam.devices?.length > 1 ? `<select id="devs" aria-label="Kamera wählen">${cam.devices.map((d, i) => `<option value="${esc(d.deviceId)}" ${d.deviceId === cam.deviceId ? 'selected' : ''}>${esc(d.label || 'Kamera ' + (i + 1))}</option>`).join('')}</select>` : ''}
-    <div class="bar"><button data-a="camback">Abbrechen</button><button data-a="refine">Genau ausrichten</button></div><button class="go" data-a="camgo">Passt, mitzählen</button></div></div>`;
+    ${devs}
+    <div class="bar"><button data-a="auto">Automatisch</button><button data-a="refine">Genau ausrichten</button></div><button class="go" data-a="camgo">Passt, mitzählen</button></div></div>`;
 }
 let shown = '';
 function render() {
@@ -311,8 +342,10 @@ const on = {
     try { if (navigator.share) return await navigator.share({ title: 'Oche', text: `Spiel mit, Raum ${room.code}`, url }); } catch (e) { if (e.name === 'AbortError') return; }
     try { await navigator.clipboard.writeText(url); toast('Link kopiert.'); } catch { toast(url); }
   },
-  cam: () => openCamera(), camoff: () => { cam.stop(); render(); },
-  camback: () => { cam.stop(); view = 'main'; render(); },
+  cam: () => { manual = false; openCamera(); },
+  manual: () => { manual = true; cam.searching = false; cam.state = 'bereit'; shown = ''; render(); },
+  auto: () => { manual = false; camMsg = ''; cam.search(); shown = ''; render(); }, camoff: () => { cam.stop(); render(); },
+  camback: () => { cam.stop(); window.speechSynthesis?.cancel(); view = 'main'; render(); },
   refine: () => toast(cam.refine() ? 'Ausgerichtet. Liegen die Linien auf den Drähten?' : 'Das Board wurde nicht erkannt. Zieh die Kreise näher an die richtigen Stellen.'),
   camgo: () => { if (!cam.inFrame) return toast('Alle vier gelben Kreise müssen im Bild sein. Zoom etwas heraus oder verschieb das Bild.'); if (!cam.start()) return toast('Die Punkte liegen nicht in der richtigen Reihenfolge.'); camMsg = 'Merkt sich das leere Board …'; view = 'main'; render(); },
   undo: () => act({ op: 'undo', gid: room.gid }), next: () => act({ op: 'next', gid: room.gid, turn: S.turn }),
