@@ -159,13 +159,13 @@ function showGuide(code) { // erst melden, wenn der Hinweis zweimal hintereinand
 function onCamera(e) {
   if (e.type === 'guide') return showGuide(e.code);
   if (e.type === 'found') {
-    camMsg = 'Kamera zählt mit'; guide.said = ''; say('Board erkannt. Los geht\'s.');
+    camMsg = 'Kamera zählt mit'; guide.said = ''; if (!e.again) say('Board erkannt. Los geht\'s.');
     if (view !== 'cam') return render();
     found = true; const g = $('#guide'); if (g) { g.textContent = 'Board erkannt. Los geht\'s.'; g.classList.add('ok'); }
     setTimeout(() => { if (view === 'cam' && found) { view = 'main'; found = false; render(); } }, 2200);
     return;
   }
-  if (e.type === 'disturbed') { cam.search(); camMsg = 'Kamera hat sich bewegt. Ich suche das Board neu.'; return render(); }
+  if (e.type === 'disturbed') { cam.search(); camMsg = 'Sicht verdeckt oder Kamera bewegt. Ich prüfe das Board.'; return render(); }
   if (e.type === 'rotated' && (cam.searching || view === 'cam')) return showZoom();
   if (e.type === 'lost' || e.type === 'rotated') {
     toast(e.type === 'lost' ? 'Die Kamera wurde beendet. Bitte neu starten.' : 'Bild gedreht. Bitte das Board neu einrichten.');

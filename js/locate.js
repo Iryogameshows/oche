@@ -3,13 +3,18 @@
 import { CAL, R, project, homography, validQuad, polar } from './board.js';
 import { redGreen, ringScore } from './vision.js';
 
+// Erst strenge Farbgrenze (warmes Licht macht auch Weiß rötlich), dann eine lockere für überstrahlte Bilder
 export function locate(px, w, h) {
+  const a = find(px, w, h, 0.62); if (a.ok) return a;
+  const b = find(px, w, h, 0.42); return b.ok || a.code === 'unclear' || a.code === 'none' ? b : a;
+}
+function find(px, w, h, red) {
   const n = w * h, mask = new Uint8Array(n);
   let light = 0;
   for (let k = 0; k < n; k++) {
     const i = k * 4; light += px[i + 1];
     const c = redGreen(px, i);
-    if (px[i] + px[i + 1] > 36) mask[k] = c > 0.62 ? 1 : c < -0.3 ? 2 : 0;
+    if (px[i] + px[i + 1] > 36) mask[k] = c > red ? 1 : c < -0.3 ? 2 : 0;
   }
   const comps = components(mask, w, h), size = c => Math.max(c.x1 - c.x0, c.y1 - c.y0);
   const rings = comps.filter(c => c.red > 0.15 * c.px.length && c.red < 0.85 * c.px.length && size(c) > 0.1 * Math.min(w, h)).sort((a, b) => size(b) - size(a));
@@ -50,7 +55,7 @@ export function locate(px, w, h) {
 }
 const cutCode = c => (c.left && c.right) || (c.top && c.bottom) ? 'close' : c.top ? 'top' : c.bottom ? 'bottom' : c.left ? 'left' : 'right';
 
-function components(mask, w, h) { // Lücken bis 3 Pixel (Drähte) überbrücken
+function components(mask, w, h) { // Lücken bis 4 Pixel (Drähte) überbrücken
   const seen = new Uint8Array(mask.length), out = [];
   for (let s = 0; s < mask.length; s++) {
     if (!mask[s] || seen[s]) continue;
@@ -59,7 +64,7 @@ function components(mask, w, h) { // Lücken bis 3 Pixel (Drähte) überbrücken
       const k = px[q], x = k % w, y = (k / w) | 0;
       if (mask[k] === 1) c.red++;
       if (x < c.x0) c.x0 = x; if (x > c.x1) c.x1 = x; if (y < c.y0) c.y0 = y; if (y > c.y1) c.y1 = y;
-      for (let ny = Math.max(0, y - 3); ny <= Math.min(h - 1, y + 3); ny++) for (let nx = Math.max(0, x - 3); nx <= Math.min(w - 1, x + 3); nx++) {
+      for (let ny = Math.max(0, y - 4); ny <= Math.min(h - 1, y + 4); ny++) for (let nx = Math.max(0, x - 4); nx <= Math.min(w - 1, x + 4); nx++) {
         const m = ny * w + nx;
         if (mask[m] && !seen[m]) { seen[m] = 1; px.push(m); }
       }
