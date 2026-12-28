@@ -1,6 +1,6 @@
 import { ORDER, R, CAL, CAL_NAMES, polar, homography, project, scoreAt, centerOf, label, points } from './board.js';
 import { replay, average, checkout, CRICKET } from './game.js';
-import { Camera } from './camera.js';
+import { Camera, MAX_ZOOM } from './camera.js';
 import { Net, newCode, cleanCode } from './net.js';
 
 const $ = s => document.querySelector(s), app = $('#app'), sheet = $('#sheet');
@@ -101,6 +101,7 @@ const link = () => location.href.split('#')[0] + '#' + room.code;
 
 /* ---------- Kamera ---------- */
 function onCamera(e) {
+  if (e.type === 'rotated' && view === 'cam') return showZoom();
   if (e.type === 'lost' || e.type === 'rotated') {
     toast(e.type === 'lost' ? 'Die Kamera wurde beendet. Bitte neu starten.' : 'Bild gedreht. Bitte das Board neu einrichten.');
     return render();
@@ -113,6 +114,7 @@ function onCamera(e) {
   if (e.type === 'takeout') act({ op: 'next', gid: room.gid, turn: S.turn, cam: true });
 }
 async function openCamera(dev) {
+  fingers.clear(); drag = -1;
   try { await cam.open(dev); view = 'cam'; cam.devices = await cam.list(); render(); keepAwake(); requestAnimationFrame(drawCal); }
   catch (e) {
     toast({ NotAllowedError: 'Kein Zugriff auf die Kamera. Erlaube sie in den Browser-Einstellungen für diese Seite.', NotFoundError: 'Dieses Gerät hat keine Kamera. Nimm ein Handy oder tippe die Würfe aufs Board.', NotReadableError: 'Die Kamera wird gerade von einer anderen App benutzt.', Insecure: 'Die Kamera geht nur über eine https-Adresse.' }[e.name] || 'Die Kamera ließ sich nicht starten.');
@@ -126,7 +128,7 @@ function drawCal() {
   const c = $('#cal'); if (view !== 'cam' || !c || cam.state === 'aus') return;
   if (c.width !== cam.w || c.height !== cam.h) { c.width = cam.w; c.height = cam.h; }
   const g = c.getContext('2d'), H = homography(CAL, cam.pts);
-  g.drawImage(cam.video, 0, 0, c.width, c.height);
+  cam.draw(g);
   if (H) {
     const path = (pts, close) => { g.beginPath(); pts.forEach((p, i) => { const q = project(H, ...p); i ? g.lineTo(...q) : g.moveTo(...q); }); if (close) g.closePath(); g.stroke(); };
     g.lineWidth = 1.5; g.strokeStyle = '#00f0ff';
@@ -138,9 +140,9 @@ function drawCal() {
   cam.pts.forEach(([x, y], i) => { g.beginPath(); g.arc(x, y, 15, 0, 7); g.lineWidth = 4; g.strokeStyle = i === drag ? '#fff' : '#ffe600'; g.stroke(); });
   if (drag >= 0) { // Lupe in der gegenüberliegenden Ecke
     const [x, y] = cam.pts[drag], r = Math.min(c.width, c.height) * 0.19, z = 4, cx = x < c.width / 2 ? c.width - r - 8 : r + 8, cy = r + 8;
-    const k = cam.vw / cam.w, q = r / z;
+    const k = cam.k, q = r / z;
     g.save(); g.beginPath(); g.arc(cx, cy, r, 0, 7); g.fillStyle = '#000'; g.fill(); g.clip();
-    g.drawImage(cam.video, (x - q) * k, (y - q) * k, 2 * q * k, 2 * q * k, cx - r, cy - r, 2 * r, 2 * r);
+    g.drawImage(cam.video, cam.sx + (x - q) * k, cam.sy + (y - q) * k, 2 * q * k, 2 * q * k, cx - r, cy - r, 2 * r, 2 * r);
     g.strokeStyle = '#ffe600'; g.lineWidth = 2; g.beginPath(); g.moveTo(cx - r, cy); g.lineTo(cx + r, cy); g.moveTo(cx, cy - r); g.lineTo(cx, cy + r); g.stroke(); g.restore();
     g.strokeStyle = '#fff'; g.lineWidth = 3; g.beginPath(); g.arc(cx, cy, r, 0, 7); g.stroke();
   }
@@ -151,16 +153,33 @@ const calPos = e => { // canvas nutzt object-fit: contain
   return [(e.clientX - b.left - (b.width - c.width * k) / 2) / k, (e.clientY - b.top - (b.height - c.height * k) / 2) / k];
 };
 let grabOff = [0, 0];
+const fingers = new Map(); // Finger auf dem Kamerabild: einer zieht oder verschiebt, zwei zoomen
+const setZoom = (z, x = cam.w / 2, y = cam.h / 2) => { cam.zoomAt(z, x, y); showZoom(); };
+const showZoom = () => { const i = $('#zoom'); if (i) { i.value = cam.zoom; $('#zoomv').textContent = f1(cam.zoom) + '×'; } };
 app.addEventListener('pointerdown', e => {
   if (e.target.id !== 'cal') return;
-  const p = calPos(e), d = cam.pts.map(q => Math.hypot(q[0] - p[0], q[1] - p[1])), i = d.indexOf(Math.min(...d));
-  drag = i; grabOff = [cam.pts[i][0] - p[0], cam.pts[i][1] - p[1]]; e.target.setPointerCapture(e.pointerId);
+  const p = calPos(e); fingers.set(e.pointerId, p); e.target.setPointerCapture(e.pointerId);
+  if (fingers.size > 1) { drag = -1; return; }
+  const d = cam.pts.map(q => Math.hypot(q[0] - p[0], q[1] - p[1])), i = d.indexOf(Math.min(...d));
+  if (d[i] > 44 * cam.w / e.target.getBoundingClientRect().width) return; // daneben: Bild verschieben
+  drag = i; grabOff = [cam.pts[i][0] - p[0], cam.pts[i][1] - p[1]];
 });
 app.addEventListener('pointermove', e => {
-  if (drag < 0 || e.target.id !== 'cal') return;
-  const p = calPos(e); cam.pts[drag] = [Math.max(0, Math.min(cam.w, p[0] + grabOff[0])), Math.max(0, Math.min(cam.h, p[1] + grabOff[1]))];
+  const was = fingers.get(e.pointerId); if (!was || e.target.id !== 'cal') return;
+  const p = calPos(e); fingers.set(e.pointerId, p);
+  if (fingers.size === 2) {
+    const o = [...fingers].find(([k]) => k !== e.pointerId)[1], gap = q => Math.hypot(q[0] - o[0], q[1] - o[1]);
+    cam.pan((p[0] - was[0]) / 2, (p[1] - was[1]) / 2);
+    return setZoom(cam.zoom * gap(p) / Math.max(20, gap(was)), (p[0] + o[0]) / 2, (p[1] + o[1]) / 2);
+  }
+  if (fingers.size > 2) return;
+  if (drag < 0) return cam.pan(p[0] - was[0], p[1] - was[1]);
+  cam.pts[drag] = [Math.max(0, Math.min(cam.w, p[0] + grabOff[0])), Math.max(0, Math.min(cam.h, p[1] + grabOff[1]))];
 });
-for (const t of ['pointerup', 'pointercancel']) app.addEventListener(t, () => drag = -1);
+for (const t of ['pointerup', 'pointercancel']) app.addEventListener(t, e => { fingers.delete(e.pointerId); drag = -1; });
+app.addEventListener('wheel', e => { if (e.target.id === 'cal') { e.preventDefault(); setZoom(cam.zoom * Math.exp(-e.deltaY / 400), ...calPos(e)); } }, { passive: false });
+app.addEventListener('input', e => { if (e.target.id === 'zoom') setZoom(+e.target.value, ...centerPts()); });
+const centerPts = () => [0, 1].map(c => cam.pts.reduce((a, p) => a + p[c], 0) / 4);
 
 /* ---------- Ansage ---------- */
 function say(t) { if (!voice || !window.speechSynthesis) return; speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(t); u.lang = 'de-DE'; u.rate = 1.05; speechSynthesis.speak(u); }
@@ -241,11 +260,12 @@ function playView() {
   </section></div>`;
 }
 function camView() {
-  return `<div class="cal"><h2>Board einrichten</h2>
-    <ol class="note"><li>Handy fest hinstellen, schräg vor dem Board, etwa 50 bis 80 cm entfernt. Das ganze Board muss im Bild sein, die Pfeile stecken noch nicht.</li><li>Zieh die gelben Kreise auf den äußeren Doppeldraht, genau zwischen ${CAL_NAMES.join(', ')}.</li><li>Tippe auf „Genau ausrichten“. Die blauen Linien sollen auf den Drähten liegen.</li></ol>
-    <canvas id="cal" aria-label="Kamerabild mit vier verschiebbaren Punkten"></canvas>
+  return `<div class="cal"><div class="stack"><h2>Board einrichten</h2>
+    <ol class="note"><li>Handy fest hinstellen, schräg vor dem Board, etwa 50 bis 80 cm entfernt. Das ganze Board muss im Bild sein, die Pfeile stecken noch nicht. Ist es klein, zoom mit zwei Fingern heran.</li><li>Zieh die gelben Kreise auf den äußeren Doppeldraht, genau zwischen ${CAL_NAMES.join(', ')}.</li><li>Tippe auf „Genau ausrichten“. Die blauen Linien sollen auf den Drähten liegen.</li></ol></div>
+    <canvas id="cal" width="${cam.w}" height="${cam.h}" aria-label="Kamerabild mit vier verschiebbaren Punkten"></canvas>
+    <div class="stack"><label class="row">Zoom<input class="grow" type="range" id="zoom" min="1" max="${MAX_ZOOM}" step="0.05" value="${cam.zoom}"><output id="zoomv">${f1(cam.zoom)}×</output></label>
     ${cam.devices?.length > 1 ? `<select id="devs" aria-label="Kamera wählen">${cam.devices.map((d, i) => `<option value="${esc(d.deviceId)}" ${d.deviceId === cam.deviceId ? 'selected' : ''}>${esc(d.label || 'Kamera ' + (i + 1))}</option>`).join('')}</select>` : ''}
-    <div class="bar"><button data-a="camback">Abbrechen</button><button data-a="refine">Genau ausrichten</button></div><button class="go" data-a="camgo">Passt, mitzählen</button></div>`;
+    <div class="bar"><button data-a="camback">Abbrechen</button><button data-a="refine">Genau ausrichten</button></div><button class="go" data-a="camgo">Passt, mitzählen</button></div></div>`;
 }
 let shown = '';
 function render() {
@@ -294,7 +314,7 @@ const on = {
   cam: () => openCamera(), camoff: () => { cam.stop(); render(); },
   camback: () => { cam.stop(); view = 'main'; render(); },
   refine: () => toast(cam.refine() ? 'Ausgerichtet. Liegen die Linien auf den Drähten?' : 'Das Board wurde nicht erkannt. Zieh die Kreise näher an die richtigen Stellen.'),
-  camgo: () => { if (!cam.start()) return toast('Die Punkte liegen nicht in der richtigen Reihenfolge.'); camMsg = 'Merkt sich das leere Board …'; view = 'main'; render(); },
+  camgo: () => { if (!cam.inFrame) return toast('Alle vier gelben Kreise müssen im Bild sein. Zoom etwas heraus oder verschieb das Bild.'); if (!cam.start()) return toast('Die Punkte liegen nicht in der richtigen Reihenfolge.'); camMsg = 'Merkt sich das leere Board …'; view = 'main'; render(); },
   undo: () => act({ op: 'undo', gid: room.gid }), next: () => act({ op: 'next', gid: room.gid, turn: S.turn }),
   quit: () => openSheet('quit'), 'quit!': () => { closeSheet(); act({ op: 'quit' }); },
   voice: () => { voice = !voice; store.set('voice', voice); if (!voice) window.speechSynthesis?.cancel(); render(); },
