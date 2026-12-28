@@ -40,6 +40,30 @@ function register(ref, cur, w, box, step, d, affine, rounds) {
   return d;
 }
 
+// Wo liegen Triple- und Doppelring auf diesem Board wirklich? Kanten der farbigen Bänder, rundum gemittelt (mm)
+const NORM = [R.t0, R.t1, R.d0, R.d1];
+export function ringRadii(px, w, h, H) {
+  const out = [];
+  for (const [r0, r1, a, b] of [[91, 115, R.t0, R.t1], [153, 179, R.d0, R.d1]]) {
+    const p = []; let top = 0, at = 0;
+    for (let r = r0; r <= r1; r += 0.5) {
+      let sum = 0, n = 0;
+      for (let k = 0; k < 20; k++) for (let o = -6; o <= 6; o += 2) {
+        const [x, y] = project(H, ...polar(r, k * 18 + o)), X = Math.floor(x), Y = Math.floor(y), u = x - X, v = y - Y;
+        if (X < 0 || Y < 0 || X > w - 2 || Y > h - 2) continue;
+        const i = (Y * w + X) * 4, j = i + w * 4; n++;
+        sum += Math.abs((redGreen(px, i) * (1 - u) + redGreen(px, i + 4) * u) * (1 - v) + (redGreen(px, j) * (1 - u) + redGreen(px, j + 4) * u) * v);
+      }
+      const m = n > 70 ? sum / n : 0; if (m > top) { top = m; at = p.length; } p.push(m);
+    }
+    let i = at, j = at; while (i > 0 && p[i] > top / 2) i--; while (j < p.length - 1 && p[j] > top / 2) j++;
+    const lo = r0 + (i + (top / 2 - p[i]) / (p[i + 1] - p[i])) / 2, hi = r0 + (j - (top / 2 - p[j]) / (p[j - 1] - p[j])) / 2;
+    const mid = (lo + hi) / 2 - (a + b) / 2, ok = top > 0.2 && Math.abs(mid) < 3 && hi - lo > 5 && hi - lo < 13;
+    out.push(a + (ok ? mid : 0), b + (ok ? mid : 0));
+  }
+  return out;
+}
+
 export class Detector {
   constructor(w, h, pts, lens) { // lens: Brennweite und Bildmitte, falls nur ein Ausschnitt verwendet wird
     this.w = w; this.h = h;
@@ -58,7 +82,7 @@ export class Detector {
     this.pose();
     this.reset();
   }
-  reset() { this.ref = this.empty = this.prev = null; this.darts = 0; this.marks = []; this.stable = 0; this.calm = 0; this.big = 0; }
+  reset() { this.ref = this.empty = this.prev = null; this.darts = 0; this.marks = []; this.tips = []; this.rings = null; this.wait = null; this.blind = 0; this.stable = 0; this.calm = 0; this.big = 0; }
 
   // Kameralage aus der Homographie: in welche Bildrichtung ragt ein Pfeil aus dem Board?
   pose() {
@@ -110,10 +134,18 @@ export class Detector {
     this.motion = moved / cur.length;
     // Leichte Dauerunruhe (Bildstabilisator, Autofokus, LED-Flimmern) darf das Auswerten nicht für immer blockieren
     this.calm = !first && this.motion < 0.012 ? this.calm + 1 : 0;
-    if (first || moved > Math.max(6, cur.length * 0.001)) { this.stable = 0; if (this.calm < 12) return null; this.calm = 0; return this.evaluate(blur(px, this.w, this.h)); }
-    this.stable++;
-    if (this.stable !== 3 && this.stable % 10) return null; // schont Akku und langsame Handys
-    return this.evaluate(blur(px, this.w, this.h));
+    if (first || moved > Math.max(6, cur.length * 0.001)) this.stable = 0; else this.stable++;
+    const due = this.wait ? ++this.wait.age >= 2 && this.motion < 0.012 : this.stable === 2 || (this.stable && this.stable % 10 === 0) || this.calm >= 12; // schont Akku und langsame Handys
+    if (!due) return null;
+    if (!this.stable) this.calm = 0;
+    const r = this.inspect(blur(px, this.w, this.h)), e = r?.event, old = this.wait?.seen || [];
+    this.wait = null;
+    if (!e || e.type === 'ready' || e.type === 'disturbed') { r?.commit(); return e || null; }
+    // Pfeil und Ziehen zählen erst, wenn ein zweites Bild dasselbe zeigt. Ein Pfeil im Flug oder eine Hand ist dann schon woanders.
+    // Sind sich zwei Bilder uneinig, entscheidet das nächste.
+    if (!old.some(o => o.type === e.type && (!e.tip || Math.hypot(e.tip[0] - o.tip[0], e.tip[1] - o.tip[1]) < 5 * this.s))) { this.wait = { age: 0, seen: [...old, e].slice(-3) }; return null; }
+    r.commit();
+    return e.type === 'moved' ? null : e;
   }
 
   // Bild auf die Referenz legen: Lage (Wackeln, Autofokus) und Helligkeit (Belichtung, Flackern)
@@ -145,44 +177,76 @@ export class Detector {
     return out;
   }
 
-  evaluate(cur) {
-    if (!this.ref) { this.ref = this.empty = cur; return { type: 'ready' }; }
+  // Einmal auswerten und sofort übernehmen (ohne Bestätigung durch ein zweites Bild)
+  evaluate(cur) { const r = this.inspect(cur); r?.commit?.(); return r?.event || null; }
+
+  // Nur nachsehen. Erst commit() ändert den gemerkten Stand; so kann process() auf ein zweites, gleiches Ergebnis warten.
+  inspect(cur) {
+    if (!this.ref) return { event: { type: 'ready' }, commit: () => { this.ref = this.empty = cur; this.rings = ringRadii(cur, this.w, this.h, this.H); } };
     cur = this.align(cur);
     const s2 = this.s ** 2, min = 130 * s2, max = 9500 * s2;
     if (this.darts) {
       const e = this.diff(cur, this.empty);
       let gone = 0; for (const k of this.marks) if (!e.mask[k]) gone++;
       // leer, wenn an allen Pfeilstellen wieder das nackte Board zu sehen ist; etwas Restunruhe ist erlaubt
-      if (e.count < min * 0.8 || (gone > 0.9 * this.marks.length && e.count < min * 5)) {
-        this.ref = this.empty = cur; this.darts = 0; this.marks = []; this.big = 0;
-        return { type: 'takeout' };
-      }
+      const clean = e.count < min * 0.8;
+      if (clean || (gone > 0.9 * this.marks.length && e.count < min * 5)) return { event: { type: 'takeout' }, commit: () => {
+        if (clean) this.renew(cur); else this.ref = this.empty; // ist noch eine Hand im Bild, gilt weiter das alte leere Board
+        this.darts = 0; this.marks = []; this.tips = []; this.big = 0; this.blind = 0;
+      } };
     }
     const d = this.diff(cur, this.ref);
-    if (d.count > max) {
-      if (++this.big < 4) return null;
-      this.big = 0; // Referenz und gezählte Pfeile behalten, vielleicht steht nur jemand davor
-      return { type: 'disturbed' };
-    }
+    if (d.count > max) return { commit: () => 0, event: ++this.big < 4 ? null : (this.big = 0, { type: 'disturbed' }) }; // Stand behalten, vielleicht steht nur jemand davor
     this.big = 0;
     if (d.count < min * 0.5) {
-      if (!this.darts) this.ref = this.empty = cur; // langsame Lichtänderung mitnehmen
+      // Langsame Lichtänderung mitnehmen, aber nur wenn nötig: jedes Übernehmen verschiebt das Bild um Bruchteile eines Pixels
+      if (!this.darts && (d.count > min * 0.1 || d.g.some(v => Math.abs(v - 1) > 0.03))) this.renew(cur);
       return null;
     }
-    const blob = this.blob(d.mask);
+    const comps = this.comps(d.mask), blob = this.blob(comps);
     if (!blob || blob.length < min) return null;
-    if (this.darts) { // wurde nur ein Pfeil herausgezogen?
+    const tip = this.tip(blob, cur, d.g);
+    if (this.darts) {
       const g = this.gain(cur, this.empty);
       let same = 0;
       for (const i of blob) if (this.delta(cur, this.empty, i * 4, g) < 22) same++;
-      if (same > blob.length * 0.6) { this.ref = cur; return null; }
+      same /= blob.length;
+      // Ein Pfeil wurde herausgezogen, oder ein steckender hat sich nur bewegt (angestoßen, Flight verdreht)
+      const known = tip && this.tips.some(q => Math.hypot(q[0] - tip[0], q[1] - tip[1]) < 10 * this.s);
+      if (same > 0.6 || (known && same > 0.25)) return { event: { type: 'moved' }, commit: () => { this.ref = cur; } };
     }
-    const tip = this.tip(blob, cur, d.g);
-    this.ref = cur;
-    if (!tip) return null;
-    this.darts++; for (const k of blob) this.marks.push(k);
-    const [x, y] = project(this.inv, ...tip);
-    return { type: 'dart', x, y, tip, ...scoreAt(x, y) };
+    if (!tip) return { event: null, commit: () => { if (++this.blind > 4) { this.ref = cur; this.blind = 0; } } };
+    // Liegt noch ein zweiter Pfeil im Bild (kurz hintereinander geworfen), bleibt er als Unterschied stehen und kommt danach dran
+    const rest = [];
+    for (const c of comps) if (c.length >= min && !blob.has.has(c)) { const q = this.tip(c, cur, d.g); if (q && Math.hypot(q[0] - tip[0], q[1] - tip[1]) > 20 * this.s) rest.push(c); }
+    const [x, y] = this.mm(...tip);
+    return { event: { type: 'dart', x, y, tip, ...scoreAt(x, y) }, commit: () => {
+      const old = this.ref; this.ref = cur; this.blind = 0;
+      if (rest.length) {
+        this.ref = cur.slice(); const p = Math.ceil(3 * this.s);
+        for (const c of rest) for (const k of c) for (let v = -p; v <= p; v++) { const a = (k + v * this.w - p) * 4; this.ref.set(old.subarray(a, a + (2 * p + 1) * 4), a); }
+      }
+      this.darts++; this.tips.push(tip); for (const k of blob) this.marks.push(k);
+    } };
+  }
+
+  // Bildpunkt in Millimeter; die Ringe liegen je nach Board etwas anders als in der Norm, das wird ausgeglichen
+  mm(px, py) {
+    const [x, y] = project(this.inv, px, py), r = Math.hypot(x, y), a = [0, R.outer, ...(this.rings || NORM), R.edge], b = [0, R.outer, ...NORM, R.edge];
+    let i = 1; while (i < a.length - 1 && r > a[i]) i++;
+    const q = r > R.edge ? r : b[i - 1] + (r - a[i - 1]) / (a[i] - a[i - 1]) * (b[i] - b[i - 1]);
+    return r ? [x * q / r, y * q / r] : [x, y];
+  }
+
+  // Neues Bild vom leeren Board übernehmen und das Raster sanft nachführen, damit nichts wegwandert
+  renew(cur) {
+    this.ref = this.empty = cur;
+    const pts = CAL.map(p => project(this.H, ...p)), n = refine(cur, this.w, this.h, pts);
+    if (n.score > 0.2 && n.pts.every((p, i) => Math.hypot(p[0] - pts[i][0], p[1] - pts[i][1]) < 4 * this.s)) {
+      const q = pts.map((p, i) => p.map((v, k) => v + 0.4 * (n.pts[i][k] - v)));
+      this.H = homography(CAL, q); this.inv = homography(q, CAL); this.pose();
+    }
+    this.rings = ringRadii(cur, this.w, this.h, this.H);
   }
 
   gain(a, b) { // Helligkeit/Weißabgleich je Farbkanal ausgleichen (Median)
@@ -219,8 +283,8 @@ export class Detector {
     return { mask, count, g };
   }
 
-  // Größte zusammenhängende Fläche; kleine Lücken überbrücken, Teile auf derselben Achse anhängen
-  blob(mask) {
+  // Zusammenhängende Flächen, größte zuerst; kleine Lücken werden überbrückt
+  comps(mask) {
     const { w } = this, rad = Math.max(2, Math.round(this.s * 1.5)), seen = new Uint8Array(mask.length), comps = [];
     for (let y = this.y0; y <= this.y1; y++) for (let x = this.x0; x <= this.x1; x++) {
       const k = y * w + x;
@@ -236,8 +300,12 @@ export class Detector {
       }
       if (comp.length > 5 * this.s ** 2) comps.push(comp);
     }
+    return comps.sort((a, b) => b.length - a.length);
+  }
+  // Größte Fläche samt aller Teile auf derselben Achse
+  blob(comps) {
     if (!comps.length) return null;
-    comps.sort((a, b) => b.length - a.length);
+    const { w } = this, has = new Set([comps[0]]);
     let main = comps[0];
     // Ein dunkler Schaft vor schwarzem Feld ist unsichtbar: der Pfeil zerfällt in Flight und Barrel.
     // Deshalb Teile einsammeln, die in der erwarteten Pfeilrichtung liegen.
@@ -251,8 +319,9 @@ export class Detector {
     for (const c of comps.slice(1)) {
       const C = axis(c, w), ex = C.mx - A.mx, ey = C.my - A.my;
       const along = Math.abs(ex * dx + ey * dy) / reach, off = Math.abs(ex * dy - ey * dx) / reach;
-      if (along < reach * 1.3 + 15 * this.s && off < 8 * this.s + 0.32 * along) main = main.concat(c);
+      if (along < reach * 1.3 + 15 * this.s && off < 8 * this.s + 0.32 * along) { main = main.concat(c); has.add(c); }
     }
+    main.has = has;
     return main;
   }
 
@@ -308,11 +377,37 @@ export class Detector {
       const real = on && [0, -1, 1].some(o => at(x - uy * o, y + ux * o) > 3.5 && !zat(x - uy * o, y + ux * o));
       hard = real ? hard + 1 : 0; if (hard >= 3) solid = t;
     }
-    let end = best.end;
+    // ein kurzer, blasser Fleck hinter einer Lücke ist Bildrauschen, keine Nadel
+    let end = best.end, last = 0;
+    for (let t = end, off = 0, n = 0, sum = 0; t > end - 14 * s; t--) {
+      const x = ox + ux * t, y = oy + uy * t;
+      const c = (at(x, y) * 2 + at(x - uy, y + ux) + at(x + uy, y - ux)) / 4;
+      if (c > 3.5) { if (off >= 2) { if (n < 5 * s && sum / n < 10) last = t; break; } n++; sum += c; off = 0; } else if (n) off++;
+    }
+    if (last) { end = best.end = last; if (solid > end) solid = end; }
     if (from !== null) {
-      if (solid !== null && solid - from > 0.8 * len) end = solid;
+      if (solid !== null && solid - from > 0.8 * len) {
+        // kurz und ganz blass dahinter ist kein Schatten, sondern die dünne Nadel
+        let sum = 0, n = 0; for (let t = solid + 4; t <= end; t++, n++) sum += at(ox + ux * t, oy + uy * t);
+        if (end - solid > 0.2 * len || (n && sum / n > 9)) end = solid;
+      }
       else end = Math.min(end, from + 1.3 * len);
     }
+    // Blasse Stahlnadel auf dunklem Feld: heller als das Board davor (ein Schatten ist nie heller). Über die ganze Länge
+    // aufsummiert hebt sie sich vom Rauschen ab, auch wenn jeder einzelne Punkt zu schwach wäre.
+    const lum = (p, x, y, k) => { const X = Math.floor(x), Y = Math.floor(y), u = x - X, v = y - Y; let m = 0; if (X < 1 || Y < 1 || X > w - 3 || Y > h - 3) return 0;
+      for (let c = 0; c < 3; c++) { const i = (Y * w + X) * 4 + c, j = i + w * 4; m += ((p[i] * (1 - u) + p[i + 4] * u) * (1 - v) + (p[j] * (1 - u) + p[j + 4] * u) * v) * k[c] / 3; } return m; };
+    const one = [1, 1, 1], bright = (t, q) => { const x = ox + ux * t - uy * q, y = oy + uy * t + ux * q; return lum(cur, x, y, one) - lum(ref, x, y, g); };
+    let more = { sum: 0, t: end };
+    for (const q0 of [-1.5, -0.5, 0.5, 1.5]) for (const lean of [-0.12, 0, 0.12]) {
+      let sum = 0;
+      for (let t = end + 1; t <= end + 0.2 * len; t++) {
+        const q = q0 + lean * (t - end), x = ox + ux * t - uy * q, y = oy + uy * t + ux * q;
+        if (lum(ref, x, y, g) < 185) { const m = (bright(t, q - 0.5) + bright(t, q + 0.5)) / 2; sum += Math.max(-10, Math.min(14, m, m - Math.max(0, (bright(t, q - 4) + bright(t, q + 4)) / 2))) - 3; }
+        if (sum > more.sum) more = { sum, t, q };
+      }
+    }
+    if (more.sum > 12 * s) end = more.t;
     this.info = { len: (best.end - from) / len, solid: (solid - from) / len };
     // seitlich genau: Schwerpunkt quer zum Pfeil auf den letzten Zentimetern, als Gerade bis zur Spitze verlängert
     let n = 0, mt = 0, mq = 0; const P = [];

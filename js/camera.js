@@ -91,7 +91,7 @@ export class Camera {
   // Automatik: Board suchen, Anweisungen melden, bei ruhigem Bild von selbst starten
   search() {
     // Bisherigen Stand aufheben: steht die Kamera noch gleich, geht es damit weiter (sonst würden steckende Pfeile als leeres Board gelten)
-    this.old = this.det && Date.now() - (this.resumed || 0) > 15000 ? { det: this.det, pts: this.pts, zoom: this.zoom, sx: this.sx, sy: this.sy, src: this.source(this.pts) } : null;
+    this.old = this.det && (Date.now() - (this.resumed || 0) > 15000 ? (this.again = 0) : ++this.again) < 3 ? { det: this.det, pts: this.pts, zoom: this.zoom, sx: this.sx, sy: this.sy, src: this.source(this.pts) } : null;
     this.det = null; this.paused = true; this.searching = true; this.state = 'sucht'; this.seen = null; this.hits = 0; this.n = 0; const v = this.home || { zoom: 1, sx: 0, sy: 0 }; this.crop(v.zoom, v.sx, v.sy); }
   source(pts) { return pts.map(([x, y]) => [this.sx + x * this.k, this.sy + y * this.k]); }
   look() {
@@ -108,7 +108,7 @@ export class Camera {
     const o = this.old, now = this.source(q.pts);
     if (o && now.every((p, i) => Math.hypot(p[0] - o.src[i][0], p[1] - o.src[i][1]) < 9 * this.vw / this.w)) {
       Object.assign(this, { zoom: o.zoom, sx: o.sx, sy: o.sy, pts: o.pts, seen: o.pts, det: o.det, old: null, resumed: Date.now(), searching: false, paused: false, state: 'aktiv' });
-      this.det.prev = null; this.det.stable = 0;
+      this.det.prev = this.det.wait = null; this.det.stable = 0;
       return this.onEvent({ type: 'found', again: true });
     }
     // so weit heranzoomen, wie Board samt steckender Pfeile ins Bild passen (nie über die echte Auflösung hinaus)
