@@ -1,6 +1,7 @@
 import { ORDER, R, CAL, CAL_NAMES, polar, homography, project, scoreAt, centerOf, label, points } from './board.js';
 import { replay, average, checkout, CRICKET } from './game.js';
 import { Camera, MAX_ZOOM } from './camera.js';
+import * as stats from './stats.js';
 import { Net, newCode, cleanCode } from './net.js';
 
 const $ = s => document.querySelector(s), app = $('#app'), sheet = $('#sheet');
@@ -71,10 +72,47 @@ function changed() {
   const old = S, oldGid = changed.gid;
   state(); changed.gid = room.gid;
   if (S && old && oldGid === room.gid) announce(old, S);
+  if (isHost()) record();
   if (room.on && view === 'main') keepAwake();
   render();
 }
 setInterval(() => { if (net && isHost()) net.broadcast(room); }, 5000);
+
+/* ---------- Globale Bestenliste ---------- */
+let share = store.get('share', true), queue = store.get('queue', []), sent = store.get('sent', []), due = null, dueT = 0, sending = false;
+// Ein gewonnenes Spiel gilt nach 8 Sekunden, damit man einen falsch erkannten Siegwurf noch zurücknehmen kann
+function record() {
+  if (!stats.enabled) return;
+  const won = share && S && S.winner !== null && !sent.includes(room.gid);
+  if (due && (!won || due.gid !== room.gid)) { clearTimeout(dueT); const old = due; due = null; if (old.gid !== room.gid || !room.on) enqueue(old); }
+  if (won) { clearTimeout(dueT); due = stats.summary(room, S); dueT = setTimeout(() => { const g = due; due = null; if (g) enqueue(g); }, 8000); }
+}
+function enqueue(g) {
+  if (sent.includes(g.gid)) return;
+  queue.push(g); sent = [...sent, g.gid].slice(-50); store.set('queue', queue); store.set('sent', sent); flush();
+}
+async function flush() {
+  if (sending || !stats.enabled) return; sending = true;
+  while (queue.length && await stats.send(queue[0])) { queue.shift(); store.set('queue', queue); }
+  sending = false;
+}
+addEventListener('online', flush); setInterval(flush, 60000);
+let table = null, sortBy = 'wins';
+async function openStats() {
+  view = 'stats'; table = null; render();
+  try { await flush(); table = await stats.board(); } catch { table = 'fehler'; }
+  if (view === 'stats') render();
+}
+const COLS = { wins: 'Siege', avg: 'Schnitt', best: 'Höchste', n180: '180er', games: 'Spiele' };
+function statsView() {
+  const rows = Array.isArray(table) ? [...table].sort((a, b) => b[sortBy] - a[sortBy] || b.wins - a.wins).slice(0, 100) : [];
+  return `<div class="board"><div class="row"><h2 class="grow">Bestenliste</h2><button data-a="back">Zurück</button></div>
+    <div class="seg" role="group" aria-label="Sortieren nach">${Object.entries(COLS).map(([k, t]) => `<button data-a="sort" data-k="${k}" aria-pressed="${k === sortBy}">${t}</button>`).join('')}</div>
+    ${table === null ? '<p class="note" role="status">Lade die Bestenliste …</p>' : table === 'fehler' ? '<p class="note" role="status">Die Bestenliste ist gerade nicht erreichbar. Prüfe dein Internet.</p><button data-a="stats">Noch einmal laden</button>'
+    : !rows.length ? '<p class="note">Noch keine Spiele. Beende ein Spiel, dann steht ihr hier.</p>'
+    : `<ol class="rank">${rows.map(p => `<li><span>${esc(p.name)}<small>${Object.entries(COLS).filter(([k]) => k !== sortBy).map(([k, t]) => `${t} ${k === 'avg' ? f1(p.avg) : p[k]}`).join(', ')}</small></span><b>${sortBy === 'avg' ? f1(p.avg) : p[sortBy]}</b></li>`).join('')}</ol>`}
+    <p class="note">Gleicher Name heißt gleicher Eintrag. Schnitt, höchste Aufnahme und 180er zählen nur bei X01, Siege nur gegen Mitspieler.</p></div>`;
+}
 
 /* ---------- Online ---------- */
 function openRoom(code) {
@@ -256,7 +294,9 @@ function homeView() {
     <div class="opt">Gewonnene Legs zum Sieg${seg('legs', c.legs, [1, 2, 3, 5].map(n => [n, n]))}</div>
     ${room.code ? `<div class="opt">Wo steht das Board?${seg('boards', room.boards, [['one', 'Alle an einem'], ['own', 'Jeder am eigenen']])}</div>` : ''}
     ${camBar()}
+    ${stats.enabled && host ? `<label class="row check"><input type="checkbox" id="share" ${share ? 'checked' : ''}><span>Ergebnis in die globale Bestenliste eintragen. Namen und Werte sind dann für alle sichtbar.</span></label>` : ''}
     ${host ? `<button class="go" data-a="start" ${room.players.length ? '' : 'disabled'}>Spiel starten</button>` : '<p class="note">Der Gastgeber startet das Spiel.</p>'}
+    ${stats.enabled ? '<button data-a="stats">Bestenliste ansehen</button>' : ''}
   </section></div>`;
 }
 function camBar() {
@@ -275,7 +315,7 @@ function playView() {
   return `<div class="play"><section class="stack">
     <div class="now ${s.bust ? 'bust' : ''}"><div class="who"><span>${esc(pl.name)}</span><small>${legs ? `${p.legs} von ${c.legs} Legs` : ''}${c.game === 'x01' && p.thrown ? ` Schnitt ${f1(average(p))}` : ''}</small></div><div class="big">${main(p)}</div><div class="hint">${hint}</div></div>
     <div class="darts">${[0, 1, 2].map(i => { const d = s.darts[i]; return `<button data-a="slot" data-i="${i}" class="${d ? 'hit' + (d.n ? '' : ' x') : ''}" ${mine ? '' : 'disabled'} aria-label="Pfeil ${i + 1}${d ? ': ' + label(d) + ', ändern' : ' eingeben'}">${d ? label(d) : '–'}</button>`; }).join('')}<output>${s.bust ? 0 : sum}</output></div>
-    ${s.winner !== null && isHost() ? `<div class="row"><button class="go grow" data-a="start">Revanche</button></div>` : `<div class="bar"><button data-a="undo" ${mine && room.events.length ? '' : 'disabled'}>Rückgängig</button><button data-a="next" class="light" ${mine && s.winner === null ? '' : 'disabled'}>${s.legWon !== null ? 'Nächstes Leg' : 'Weiter'}</button></div>`}
+    ${s.winner !== null && isHost() ? `<div class="row"><button data-a="undo">Rückgängig</button><button class="go grow" data-a="start">Revanche</button>${stats.enabled ? '<button data-a="stats">Bestenliste</button>' : ''}</div>` : `<div class="bar"><button data-a="undo" ${mine && room.events.length ? '' : 'disabled'}>Rückgängig</button><button data-a="next" class="light" ${mine && s.winner === null ? '' : 'disabled'}>${s.legWon !== null ? 'Nächstes Leg' : 'Weiter'}</button></div>`}
     ${c.game === 'cricket' ? `<table><thead><tr><th>Feld</th>${CRICKET.map(n => `<th>${n === 25 ? 'B' : n}</th>`).join('')}<th>Pkt.</th></tr></thead><tbody>${room.players.map((q, i) => `<tr><td>${esc(q.name)}</td>${CRICKET.map(n => `<td class="m">${['', '/', 'X', 'Ⓧ'][s.p[i].marks[n]]}</td>`).join('')}<td>${s.p[i].pts}</td></tr>`).join('')}</tbody></table>`
     : `<div class="others">${room.players.map((q, i) => { const z = s.p[i]; return `<div class="pl ${i === s.cur ? 'on' : ''}"><span>${esc(q.name)}</span><small>${legs ? z.legs + ' Legs' : ''}${c.game === 'x01' ? ` Ø ${f1(average(z))}${z.best ? ', max. ' + z.best : ''}${z.n180 ? `, ${z.n180} × 180` : ''}` : ''}</small><b>${main(z)}</b></div>`; }).join('')}</div>`}
   </section><section class="stack">
@@ -300,10 +340,10 @@ function camView() {
 }
 let shown = '';
 function render() {
-  const key = view === 'cam' ? 'cam' : room.on ? 'play' : 'home';
+  const key = view === 'cam' || view === 'stats' ? view : room.on ? 'play' : 'home';
   if (key === 'cam' && shown === 'cam' && $('#cal')) return; // laufendes Kamerabild nicht neu aufbauen
-  const a = document.activeElement, keep = [...app.querySelectorAll('input')].map(i => [i.id, i.value]), foc = a?.id, sel = a?.selectionStart;
-  app.innerHTML = key === 'cam' ? camView() : key === 'play' ? playView() : homeView();
+  const a = document.activeElement, keep = [...app.querySelectorAll('input:not([type=checkbox])')].map(i => [i.id, i.value]), foc = a?.id, sel = a?.selectionStart;
+  app.innerHTML = key === 'cam' ? camView() : key === 'stats' ? statsView() : key === 'play' ? playView() : homeView();
   for (const [i, v] of keep) { const e = document.getElementById(i); if (e) e.value = v; }
   if (foc && shown === key) { const e = document.getElementById(foc); if (e && app.contains(e)) { e.focus({ preventScroll: true }); if (e.setSelectionRange && sel != null) e.setSelectionRange(sel, sel); } }
   if (shown !== key) scrollTo(0, 0);
@@ -348,6 +388,7 @@ const on = {
   camback: () => { cam.stop(); window.speechSynthesis?.cancel(); view = 'main'; render(); },
   refine: () => toast(cam.refine() ? 'Ausgerichtet. Liegen die Linien auf den Drähten?' : 'Das Board wurde nicht erkannt. Zieh die Kreise näher an die richtigen Stellen.'),
   camgo: () => { if (!cam.inFrame) return toast('Alle vier gelben Kreise müssen im Bild sein. Zoom etwas heraus oder verschieb das Bild.'); if (!cam.start()) return toast('Die Punkte liegen nicht in der richtigen Reihenfolge.'); camMsg = 'Merkt sich das leere Board …'; view = 'main'; render(); },
+  stats: openStats, back: () => { view = 'main'; render(); }, sort: b => { sortBy = b.k; render(); },
   undo: () => act({ op: 'undo', gid: room.gid }), next: () => act({ op: 'next', gid: room.gid, turn: S.turn }),
   quit: () => openSheet('quit'), 'quit!': () => { closeSheet(); act({ op: 'quit' }); },
   voice: () => { voice = !voice; store.set('voice', voice); if (!voice) window.speechSynthesis?.cancel(); render(); },
@@ -365,7 +406,7 @@ document.addEventListener('click', e => {
   const b = e.target.closest('[data-a]'); if (b && !b.disabled) on[b.dataset.a]?.(b.dataset, e);
 });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && sheetFor) closeSheet(); });
-document.addEventListener('change', e => { if (e.target.id === 'devs') { shown = ''; openCamera(e.target.value); } });
+document.addEventListener('change', e => { if (e.target.id === 'share') { share = e.target.checked; store.set('share', share); } if (e.target.id === 'devs') { shown = ''; openCamera(e.target.value); } });
 document.addEventListener('submit', e => {
   e.preventDefault(); const i = e.target.querySelector('input'), v = i.value.trim(); if (!v) return;
   if (e.target.dataset.f === 'add') { i.value = ''; act({ op: 'add', name: v }); document.getElementById('name')?.focus(); } else joinRoom(cleanCode(v));
@@ -378,7 +419,7 @@ const boot = () => {
   else if (code.length === 5) { openRoom(code); }
   else { delete room.code; changed(); }
 };
-addEventListener('DOMContentLoaded', boot);
+addEventListener('DOMContentLoaded', () => { boot(); flush(); });
 addEventListener('hashchange', () => { const c = cleanCode(location.hash.slice(1)); if (c.length === 5 && c !== room.code) joinRoom(c); });
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js');
 window.oche = { cam, get room() { return room; }, get S() { return S; } };

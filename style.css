@@ -121,3 +121,13 @@ input[type=range]::-moz-range-thumb{width:30px;height:30px;border:0;border-radiu
   #sheet>div{max-width:none;padding-top:10px;gap:7px}
   .pad{grid-template-columns:repeat(10,1fr)}.pad button{font-size:24px;min-height:46px}
 }
+
+/* Bestenliste */
+.board{display:grid;gap:16px;max-width:720px;margin:auto}
+.board .seg button{font-size:16px}
+.rank{margin:0;padding:0;list-style:none;counter-reset:r}
+.rank li{counter-increment:r;display:grid;grid-template-columns:44px minmax(0,1fr) auto;align-items:center;padding:10px 4px;border-bottom:1px solid var(--line)}
+.rank li::before{content:counter(r);font:800 30px/1 Cond;color:var(--pale)}
+.rank span{font-weight:700;font-size:19px;overflow-wrap:anywhere}.rank small{display:block;font-weight:400;font-size:14px;color:var(--pale)}
+.rank b{font:800 44px/1 Cond;font-variant-numeric:tabular-nums}
+.check{align-items:flex-start;font-size:15px;color:var(--pale)}.check input{width:24px;min-height:24px;height:24px;flex:none;accent-color:var(--red)}
