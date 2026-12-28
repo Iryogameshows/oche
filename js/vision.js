@@ -136,6 +136,7 @@ export class Detector {
     this.calm = !first && this.motion < 0.012 ? this.calm + 1 : 0;
     if (first || moved > Math.max(6, cur.length * 0.001)) this.stable = 0; else this.stable++;
     const due = this.wait ? ++this.wait.age >= 2 && this.motion < 0.012 : this.stable === 2 || (this.stable && this.stable % 10 === 0) || this.calm >= 12; // schont Akku und langsame Handys
+    this.note = null; // Grund, falls ein Unterschied nicht gezählt wird (nur für „Bild sichern“)
     if (!due) return null;
     if (!this.stable) this.calm = 0;
     const r = this.inspect(blur(px, this.w, this.h)), e = r?.event, old = this.wait?.seen || [];
@@ -143,7 +144,7 @@ export class Detector {
     if (!e || e.type === 'ready' || e.type === 'disturbed') { r?.commit(); return e || null; }
     // Pfeil und Ziehen zählen erst, wenn ein zweites Bild dasselbe zeigt. Ein Pfeil im Flug oder eine Hand ist dann schon woanders.
     // Sind sich zwei Bilder uneinig, entscheidet das nächste.
-    if (!old.some(o => o.type === e.type && (!e.tip || Math.hypot(e.tip[0] - o.tip[0], e.tip[1] - o.tip[1]) < 5 * this.s))) { this.wait = { age: 0, seen: [...old, e].slice(-3) }; return null; }
+    if (!old.some(o => o.type === e.type && (!e.tip || Math.hypot(e.tip[0] - o.tip[0], e.tip[1] - o.tip[1]) < 5 * this.s))) { if (old.length) this.note = 'zwei Bilder uneinig'; this.wait = { age: 0, seen: [...old, e].slice(-3) }; return null; }
     r.commit();
     return e.type === 'moved' ? null : e;
   }
@@ -196,6 +197,7 @@ export class Detector {
       } };
     }
     const d = this.diff(cur, this.ref);
+    if (d.count > max) this.note = 'zu viel verändert';
     if (d.count > max) return { commit: () => 0, event: ++this.big < 4 ? null : (this.big = 0, { type: 'disturbed' }) }; // Stand behalten, vielleicht steht nur jemand davor
     this.big = 0;
     if (d.count < min * 0.5) {
@@ -204,8 +206,10 @@ export class Detector {
       return null;
     }
     const comps = this.comps(d.mask), blob = this.blob(comps);
-    if (!blob || blob.length < min) return null;
+    if (!blob || blob.length < min) { this.note = 'Unterschied zu klein'; return null; }
     const tip = this.tip(blob, cur, d.g);
+    // Echte Pfeile zeigen mindestens 60 % der erwarteten Länge. Kürzeres ist ein Reflex, eine Fingerspitze oder ein nur halb erkannter Pfeil.
+    const short = tip && this.info.len < 0.5;
     if (this.darts) {
       const g = this.gain(cur, this.empty);
       let same = 0;
@@ -213,9 +217,10 @@ export class Detector {
       same /= blob.length;
       // Ein Pfeil wurde herausgezogen, oder ein steckender hat sich nur bewegt (angestoßen, Flight verdreht)
       const known = tip && this.tips.some(q => Math.hypot(q[0] - tip[0], q[1] - tip[1]) < 10 * this.s);
-      if (same > 0.6 || (known && same > 0.25)) return { event: { type: 'moved' }, commit: () => { this.ref = cur; } };
+      if (same > 0.6 || (known && same > 0.25)) return { event: { type: 'moved' }, commit: () => { this.ref = cur; this.note = 'als bewegter Pfeil gewertet'; } };
     }
-    if (!tip) return { event: null, commit: () => { if (++this.blind > 4) { this.ref = cur; this.blind = 0; } } };
+    if (!tip || short) this.note = short ? 'zu kurz für einen Pfeil' : 'keine Spitze gefunden';
+    if (!tip || short) return { event: null, commit: () => { if (++this.blind > 4) { this.ref = cur; this.blind = 0; } } };
     // Liegt noch ein zweiter Pfeil im Bild (kurz hintereinander geworfen), bleibt er als Unterschied stehen und kommt danach dran
     const rest = [];
     for (const c of comps) if (c.length >= min && !blob.has.has(c)) { const q = this.tip(c, cur, d.g); if (q && Math.hypot(q[0] - tip[0], q[1] - tip[1]) > 20 * this.s) rest.push(c); }
